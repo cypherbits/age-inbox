@@ -37,9 +37,12 @@ pub fn is_valid_name(name: &str) -> bool {
     is_portable_segment(name)
 }
 
-/// Checks a relative `/`-separated path with no empty or dot segments.
+/// Checks a relative `/`-separated path: no empty, dot or hidden segments.
 pub fn is_valid_subpath(path: &str) -> bool {
-    !path.is_empty() && path.split('/').all(is_portable_segment)
+    !path.is_empty()
+        && path
+            .split('/')
+            .all(|segment| !segment.starts_with('.') && is_portable_segment(segment))
 }
 
 /// Returns the sidecar path for an encrypted payload. Plain `.age` names get

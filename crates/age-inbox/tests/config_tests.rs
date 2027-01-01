@@ -1,3 +1,4 @@
+#![cfg(feature = "storage-json")]
 use age_inbox::config::{parse_vault_config, read_vault_config_file, VaultPermissions};
 use age_inbox::crypto::derive_keys;
 use age_inbox::error::InboxError;

@@ -64,6 +64,9 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-features --locked
 
+      - name: Run library tests without optional storage feature
+        run: cargo test -p age-inbox --no-default-features --locked
+
       - name: Validate OpenAPI contract
         run: |
           python -m pip install --quiet openapi-spec-validator

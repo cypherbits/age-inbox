@@ -158,14 +158,17 @@ names with extensions). Unicode is permitted.
 
 - A vault name is one such component inside `vaults_dir`; it must name a real directory, not a
   symlink.
-- Relative file/subfolder paths use `/` separators and contain no empty, `.` or `..` segments.
+- Relative file/subfolder paths use `/` separators and contain no empty, `.`, `..` or hidden
+  (dot-prefixed) segments.
 - Existing payloads and sidecars are canonicalized and must remain inside the canonical vault
   directory. Symlinks escaping the vault (or any symlink payload) are rejected.
 - Only payload names are valid targets for download, metadata, owner delete and raw delete.
   Deleting a payload removes its adjacent sidecar when present.
 - Listing returns regular `.age` payloads recursively in deterministic sorted order, skipping
-  dotfiles, symlinks and non-payload files. Listing endpoints skip payloads without an existing
-  sidecar; the unlocked listing also skips undecryptable sidecars.
+  dotfiles, symlinks and non-payload files. Legacy payloads with now non-portable or hidden path
+  segments are skipped in listings instead of failing the whole listing; direct access to them
+  remains rejected. Listing endpoints skip payloads without an existing sidecar; the unlocked
+  listing also skips undecryptable sidecars.
 
 ## 6. Write and read semantics
 

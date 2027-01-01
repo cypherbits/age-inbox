@@ -51,6 +51,7 @@ pub fn map_json_rejection(rejection: JsonRejection) -> ApiError {
     let code = match status {
         StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
         StatusCode::UNPROCESSABLE_ENTITY => "invalid_request",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
         _ => "invalid_json",
     };
     ApiError::new(status, code, rejection.body_text())

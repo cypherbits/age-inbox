@@ -63,21 +63,38 @@ paths:
               schema:
                 $ref: '#/components/schemas/CreateInboxResponse'
         '400':
-          description: Invalid vault name or malformed JSON.
+          description: Invalid vault name (handler JSON error) or malformed JSON (plain-text Axum extractor rejection).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
+            text/plain:
+              schema:
+                type: string
         '409':
           description: Vault already exists.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
+        '413':
+          description: Request body exceeds MAX_UPLOAD_SIZE_BYTES (plain-text Axum body-limit rejection).
+          content:
+            text/plain:
+              schema:
+                type: string
         '415':
-          description: Missing application/json content type (extractor response).
+          description: Missing application/json content type (plain-text extractor response).
+          content:
+            text/plain:
+              schema:
+                type: string
         '422':
-          description: Structurally invalid JSON such as an unknown field (extractor response).
+          description: Structurally invalid JSON such as an unknown field (plain-text extractor response).
+          content:
+            text/plain:
+              schema:
+                type: string
         '500':
           $ref: '#/components/responses/InternalErrorV1'
   /inbox/{name}/config:
@@ -235,11 +252,14 @@ paths:
               schema:
                 $ref: '#/components/schemas/MessageResponse'
         '400':
-          description: Invalid vault name or malformed JSON.
+          description: Invalid vault name (handler JSON error) or malformed JSON (plain-text Axum extractor rejection).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
+            text/plain:
+              schema:
+                type: string
         '401':
           description: Wrong password.
           content:
@@ -258,10 +278,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
+        '413':
+          description: Request body exceeds MAX_UPLOAD_SIZE_BYTES (plain-text Axum body-limit rejection).
+          content:
+            text/plain:
+              schema:
+                type: string
         '415':
-          description: Missing application/json content type (extractor response).
+          description: Missing application/json content type (plain-text extractor response).
+          content:
+            text/plain:
+              schema:
+                type: string
         '422':
-          description: Invalid JSON structure (extractor response).
+          description: Invalid JSON structure (plain-text extractor response).
+          content:
+            text/plain:
+              schema:
+                type: string
         '500':
           $ref: '#/components/responses/InternalErrorV1'
   /inbox/{name}/lock:
@@ -409,6 +443,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
+        '413':
+          description: Stored sidecar or metadata plaintext exceeds the 256 KiB read limit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
         '416':
           $ref: '#/components/responses/RangeNotSatisfiableV1'
         '500':
@@ -453,6 +493,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResV1'
         '404':
           description: Vault, payload or metadata sidecar missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '413':
+          description: Stored sidecar or metadata plaintext exceeds the 256 KiB read limit.
           content:
             application/json:
               schema:
@@ -653,6 +699,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
+        '413':
+          description: Request body exceeds MAX_UPLOAD_SIZE_BYTES (`payload_too_large`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
         '415':
           description: Missing application/json content type (`unsupported_media_type`).
           content:
@@ -799,6 +851,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResV2'
         '404':
           description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '413':
+          description: Request body exceeds MAX_UPLOAD_SIZE_BYTES (`payload_too_large`).
           content:
             application/json:
               schema:
@@ -968,6 +1026,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
+        '413':
+          description: Stored sidecar or metadata plaintext exceeds the 256 KiB read limit (`payload_too_large`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
         '416':
           $ref: '#/components/responses/RangeNotSatisfiableV2'
         '500':
@@ -1008,6 +1072,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResV2'
         '404':
           description: Vault, payload or sidecar missing (`metadata_not_found` for a missing sidecar).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '413':
+          description: Stored sidecar or metadata plaintext exceeds the 256 KiB read limit (`payload_too_large`).
           content:
             application/json:
               schema:
@@ -1197,21 +1267,21 @@ components:
       name: path
       in: path
       required: true
-      description: Legacy wildcard path capture (relative `/`-separated payload path). It must not contain dot segments, backslashes, empty segments or escape the vault. Use the v2 query parameter for new clients.
+      description: Legacy wildcard path capture (relative `/`-separated payload path). It must not contain dot/hidden segments, backslashes, empty segments or escape the vault. Use the v2 query parameter for new clients.
       schema:
         type: string
     FilePathQuery:
       name: path
       in: query
       required: true
-      description: Relative `/`-separated encrypted payload path inside the vault (must end in `.age` and not `.meta.age`).
+      description: Relative `/`-separated encrypted payload path inside the vault (must end in `.age`, not `.meta.age`, and contain no empty, dot, hidden or backslash segments).
       schema:
         type: string
     UploadPathQuery:
       name: path
       in: query
       required: false
-      description: Optional `/`-separated relative subfolder under the vault. Requires `allow_subfolders`.
+      description: Optional `/`-separated relative subfolder under the vault. Requires `allow_subfolders` and portable non-hidden segments.
       schema:
         type: string
     Range:

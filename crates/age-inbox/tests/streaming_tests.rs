@@ -191,3 +191,36 @@ fn ranged_decryption_touches_bounded_bytes_of_a_large_file() {
     assert_eq!(full, plaintext);
     assert!(counter.load(std::sync::atomic::Ordering::SeqCst) >= total_ciphertext);
 }
+
+#[test]
+fn ranged_decryption_is_bounded_for_middle_start_and_non_multiple_lengths() {
+    let keys = derive_keys("pw", "v").unwrap();
+    // Deliberately not a multiple of the 64 KiB age chunk size.
+    let size = 2 * 1024 * 1024 + 1_000;
+    let plaintext: Vec<u8> = (0..size as u32)
+        .map(|i| ((i * 7 + 3) % 251) as u8)
+        .collect();
+    let ciphertext = encrypt_bytes(&keys.recipient, &plaintext);
+    let total_ciphertext = ciphertext.len() as u64;
+    let cases: [(u64, u64); 3] = [
+        (0, 3),
+        (1_048_577, 1_048_588),
+        (size as u64 - 4_096, size as u64 - 1),
+    ];
+    for (start, end) in cases {
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reader = TrackingReader {
+            inner: Cursor::new(ciphertext.clone()),
+            bytes_read: counter.clone(),
+        };
+        let mut decrypted = DecryptedFile::new(reader, &keys.identity).unwrap();
+        let mut output = Vec::new();
+        decrypted.read_exact_range(start, end, &mut output).unwrap();
+        assert_eq!(output, plaintext[start as usize..=end as usize]);
+        let touched = counter.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            touched < 300 * 1024 && touched < total_ciphertext / 4,
+            "range {start}-{end} touched {touched} bytes of {total_ciphertext}; expected bounded reads"
+        );
+    }
+}

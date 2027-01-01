@@ -229,26 +229,28 @@ fn versioned_routers() -> (Router<AppState>, Router<AppState>) {
             delete(delete::delete_raw_v1),
         );
 
+    // Nested under /v2 so this router's JSON 404/405 fallbacks never apply
+    // to legacy /inbox routes.
     let v2 = Router::new()
-        .route("/v2/inbox", post(vault::create_v2))
-        .route("/v2/inbox/{name}/config", get(vault::config_v2))
-        .route("/v2/inbox/{name}/upload", post(upload::upload_v2))
-        .route("/v2/inbox/{name}/unlock", post(vault::unlock_v2))
-        .route("/v2/inbox/{name}/lock", post(vault::lock_v2))
-        .route("/v2/inbox/{name}/list", get(list::list_v2))
-        .route("/v2/inbox/{name}/download", get(download::download_v2))
-        .route("/v2/inbox/{name}/metadata", get(metadata::metadata_v2))
-        .route("/v2/inbox/{name}/delete", delete(delete::delete_v2))
-        .route("/v2/inbox/{name}/raw/list", get(list::raw_list_v2))
+        .route("/inbox", post(vault::create_v2))
+        .route("/inbox/{name}/config", get(vault::config_v2))
+        .route("/inbox/{name}/upload", post(upload::upload_v2))
+        .route("/inbox/{name}/unlock", post(vault::unlock_v2))
+        .route("/inbox/{name}/lock", post(vault::lock_v2))
+        .route("/inbox/{name}/list", get(list::list_v2))
+        .route("/inbox/{name}/download", get(download::download_v2))
+        .route("/inbox/{name}/metadata", get(metadata::metadata_v2))
+        .route("/inbox/{name}/delete", delete(delete::delete_v2))
+        .route("/inbox/{name}/raw/list", get(list::raw_list_v2))
         .route(
-            "/v2/inbox/{name}/raw/download",
+            "/inbox/{name}/raw/download",
             get(download_raw::download_raw_v2),
         )
-        .route("/v2/inbox/{name}/raw/delete", delete(delete::delete_raw_v2))
+        .route("/inbox/{name}/raw/delete", delete(delete::delete_raw_v2))
         .fallback(v2_not_found)
         .method_not_allowed_fallback(v2_method_not_allowed);
 
-    (v1, v2)
+    (v1, Router::new().nest("/v2", v2))
 }
 
 /// Builds the router using `MAX_UPLOAD_SIZE_BYTES` from the environment.

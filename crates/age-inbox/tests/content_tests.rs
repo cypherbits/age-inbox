@@ -1,3 +1,4 @@
+#![cfg(feature = "storage-json")]
 use age_inbox::crypto::derive_keys;
 use age_inbox::error::InboxError;
 use age_inbox::metadata::{

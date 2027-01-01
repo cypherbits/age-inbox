@@ -1,3 +1,4 @@
+#![cfg(feature = "storage-json")]
 use age_inbox::config::VaultPermissions;
 use age_inbox::crypto::derive_keys;
 use age_inbox::error::InboxError;
@@ -158,4 +159,12 @@ fn symlinks_cannot_escape_the_vault() {
         b"outside payload"
     );
     assert!(list_payloads(&vault_dir).unwrap() == vec!["real.age".to_string()]);
+}
+
+#[test]
+fn hidden_subpath_segments_are_rejected_because_listings_skip_dotfiles() {
+    for invalid in [".hidden", "docs/.hidden", "a/./b", ".env/file"] {
+        assert!(!is_valid_subpath(invalid), "{invalid}");
+    }
+    assert!(is_valid_subpath("docs/visible"));
 }

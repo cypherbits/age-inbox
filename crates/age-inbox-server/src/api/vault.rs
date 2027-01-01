@@ -185,7 +185,16 @@ async fn lock_service(state: &AppState, name: &str) -> Result<(), ApiError> {
         drop(stripe);
         return Err(error);
     }
-    let removed = state.unlocked_vaults.write().await.remove(name).is_some();
+    let mut vaults = state.unlocked_vaults.write().await;
+    // Expired entries are not an active unlock, even if the background reaper
+    // has not removed them yet. Lock must behave the same before and after
+    // reaping: 404 vault_not_unlocked.
+    let removed = match vaults.remove(name) {
+        Some(vault) if Instant::now() < vault.expires_at => true,
+        Some(_) => false,
+        None => false,
+    };
+    drop(vaults);
     drop(stripe);
     if removed {
         Ok(())

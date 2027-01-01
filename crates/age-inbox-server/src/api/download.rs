@@ -127,6 +127,9 @@ async fn download_service(
 
     let vault_dir = handle.dir;
     let relative = relative_path.to_string();
+    // Hold the streaming permit across sidecar decryption, opening and range
+    // sizing so all blocking crypto work for a download shares the same bound.
+    let permit = state.acquire_stream_slot().await;
     let (decrypted, resolved_filename, total_size) = run_blocking(move || {
         let payload = resolve_payload(&vault_dir, &relative).map_err(ApiError::from)?;
         let sidecar = resolve_sidecar(&vault_dir, &payload).map_err(ApiError::from)?;
@@ -172,7 +175,6 @@ async fn download_service(
         return Err(ApiError::range_not_satisfiable(total));
     }
 
-    let permit = state.acquire_stream_slot().await;
     let body = spawn_decrypted_body(decrypted, decision, permit);
     let disposition = content_disposition(&resolved_filename);
     let mut builder = Response::builder()

@@ -1,3 +1,4 @@
+#![cfg(feature = "storage-json")]
 #![allow(deprecated)]
 use age_inbox::config::read_vault_config_file;
 use age_inbox::config::VaultPermissions;

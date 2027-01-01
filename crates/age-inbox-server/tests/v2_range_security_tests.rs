@@ -690,3 +690,216 @@ async fn v2_lock_unlock_permission_and_wrong_password_are_structured_errors() {
         "invalid_password"
     );
 }
+
+#[tokio::test]
+async fn lock_on_expired_unlock_is_deterministic_before_reaper() {
+    let dir = tempfile::tempdir().unwrap();
+    let state =
+        AppState::new(dir.path().to_path_buf()).with_unlock_duration(Duration::from_millis(100));
+    let (base_url, _dir) = common::serve_app(state.clone(), dir).await;
+    let client = reqwest::Client::new();
+    create_vault(&client, &base_url, "stale-lock", "pw", json!({})).await;
+    unlock(&client, &base_url, "stale-lock", "pw").await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    // No list/delete lookup and no reaper ran: the expired map entry is still
+    // present but must be treated as not unlocked by lock.
+    assert_eq!(state.unlocked_vaults.read().await.len(), 1);
+    let response = client
+        .post(format!("{base_url}/v2/inbox/stale-lock/lock"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "vault_not_unlocked");
+    assert!(state.unlocked_vaults.read().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_non_portable_payload_paths_are_skipped_not_fatal_in_listings() {
+    let (base_url, dir) = common::setup_app().await;
+    let client = reqwest::Client::new();
+    create_vault(&client, &base_url, "legacy-paths", "pw", json!({})).await;
+    let path = upload(
+        &client,
+        &base_url,
+        "legacy-paths",
+        "valid.txt",
+        "test",
+        b"valid".to_vec(),
+    )
+    .await;
+    unlock(&client, &base_url, "legacy-paths", "pw").await;
+    let vault_dir = dir.path().join("legacy-paths");
+    let legacy_dir = vault_dir.join("legacy:dir");
+    std::fs::create_dir(&legacy_dir).unwrap();
+    let payload_src = vault_dir.join(&path);
+    let sidecar_src = age_inbox::paths::metadata_sidecar_for(&payload_src).unwrap();
+    std::fs::copy(&payload_src, legacy_dir.join("old.age")).unwrap();
+    let legacy_sidecar = legacy_dir.join("old.meta.age");
+    std::fs::copy(sidecar_src, &legacy_sidecar).unwrap();
+
+    for endpoint in [
+        format!("{base_url}/v2/inbox/legacy-paths/list"),
+        format!("{base_url}/v2/inbox/legacy-paths/raw/list"),
+    ] {
+        let response = client.get(&endpoint).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{endpoint}");
+        let entries: Value = response.json().await.unwrap();
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{endpoint}: {entries:?}");
+        assert_eq!(entries[0]["path"], path);
+    }
+}
+
+fn set_permissions(dir: &Path, name: &str, permissions: &Value) {
+    let config_path = dir.join(name).join(".inbox-age.config");
+    let original = std::fs::read_to_string(&config_path).unwrap();
+    let updated = original
+        .lines()
+        .map(|line| {
+            if line.starts_with("permissions: ") {
+                format!(
+                    "permissions: {}",
+                    serde_json::to_string(permissions).unwrap()
+                )
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(config_path, updated).unwrap();
+}
+
+fn permissions_without(flag: &str) -> Value {
+    let mut permissions = json!({
+        "allow_subfolders": false,
+        "allow_upload": true,
+        "allow_download": true,
+        "allow_list": true,
+        "allow_delete": true,
+        "allow_metadata": true,
+        "allow_lock_unlock": true
+    });
+    permissions[flag] = json!(false);
+    permissions
+}
+
+#[tokio::test]
+async fn v2_permission_flags_deny_each_operation_with_structured_errors() {
+    let (base_url, dir) = common::setup_app().await;
+    let client = reqwest::Client::new();
+    create_vault(&client, &base_url, "perm-vault", "pw", json!({})).await;
+    let path = upload(
+        &client,
+        &base_url,
+        "perm-vault",
+        "keep.txt",
+        "test",
+        b"kept".to_vec(),
+    )
+    .await;
+    unlock(&client, &base_url, "perm-vault", "pw").await;
+
+    set_permissions(
+        dir.path(),
+        "perm-vault",
+        &permissions_without("allow_upload"),
+    );
+    let denied_upload = client
+        .post(format!("{base_url}/v2/inbox/perm-vault/upload"))
+        .multipart(Form::new().part("file", Part::bytes(b"new".to_vec()).file_name("new.txt")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_upload.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        denied_upload.json::<Value>().await.unwrap()["error"]["code"],
+        "permission_denied"
+    );
+
+    set_permissions(dir.path(), "perm-vault", &permissions_without("allow_list"));
+    for endpoint in ["list", "raw/list"] {
+        let response = client
+            .get(format!("{base_url}/v2/inbox/perm-vault/{endpoint}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{endpoint}");
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "permission_denied",
+            "{endpoint}"
+        );
+    }
+
+    set_permissions(
+        dir.path(),
+        "perm-vault",
+        &permissions_without("allow_download"),
+    );
+    for endpoint in [
+        format!("{base_url}/v2/inbox/perm-vault/download"),
+        format!("{base_url}/v2/inbox/perm-vault/raw/download"),
+    ] {
+        let response = client
+            .get(endpoint)
+            .query(&[("path", path.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "permission_denied"
+        );
+    }
+
+    set_permissions(
+        dir.path(),
+        "perm-vault",
+        &permissions_without("allow_delete"),
+    );
+    for endpoint in [
+        format!("{base_url}/v2/inbox/perm-vault/delete"),
+        format!("{base_url}/v2/inbox/perm-vault/raw/delete"),
+    ] {
+        let response = client
+            .delete(endpoint)
+            .query(&[("path", path.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "permission_denied"
+        );
+    }
+    // Denied deletes did not remove anything.
+    set_permissions(
+        dir.path(),
+        "perm-vault",
+        &json!({
+            "allow_subfolders": false,
+            "allow_upload": true,
+            "allow_download": true,
+            "allow_list": true,
+            "allow_delete": true,
+            "allow_metadata": true,
+            "allow_lock_unlock": true
+        }),
+    );
+    let listed: Value = client
+        .get(format!("{base_url}/v2/inbox/perm-vault/raw/list"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+}

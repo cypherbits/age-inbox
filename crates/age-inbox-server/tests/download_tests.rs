@@ -119,9 +119,9 @@ async fn download_without_metadata_sidecar_fails() {
     assert_eq!(downloaded.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
-/// If metadata sidecar is missing, Range requests still return partial content.
+/// Legacy v1 requires a sidecar even for Range requests (v2 returns structured 404).
 #[tokio::test]
-async fn download_without_metadata_sidecar_with_range_returns_partial_content() {
+async fn download_without_metadata_sidecar_with_range_fails_on_legacy_v1() {
     let (base_url, dir) = common::setup_app().await;
     let client = reqwest::Client::new();
     common::create_vault(&client, &base_url, true).await;

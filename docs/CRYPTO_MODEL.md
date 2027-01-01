@@ -54,19 +54,29 @@ streams and authenticates every chunk.
 For ranges, `DecryptedFile` wraps a generic `Read + Seek` source in the `age` stream reader:
 
 - `plaintext_len()` seeks to the ciphertext end, authenticates the final chunk and returns the
-  plaintext length. The upstream implementation reads only the last chunk (at most about 64 KiB
-  of ciphertext) and restores the source position.
+  plaintext length, restoring the source position. The header `BufReader` prefetches at most
+  8 KiB. The upstream `age` reader decrypts only the last chunk (at most 64 KiB + 16-byte tag),
+  but for plaintext lengths that are not exact multiples of 64 KiB it reads/decrypts that last
+  chunk twice while resolving the end-relative seek (measured worst case roughly 139 KiB of
+  ciphertext read per length probe). The final chunk can also be visited twice when it is part of
+  a range.
 - `read_exact_range(start, end, writer)` computes length, seeks the ciphertext to the start of
   the chunk containing `start`, decrypts only chunks intersecting the range and writes exactly
-  the requested plaintext bytes. It does not traverse the ciphertext prefix or buffer the whole
-  file/range in memory.
+  the requested plaintext bytes. It does not traverse the ciphertext prefix, read the suffix, or
+  buffer the whole file/range in memory. A range on a very large file costs O(range chunks + at
+  most two final-chunk reads) and constant memory. Payloads of one block (64 KiB plaintext or less)
+  are naturally the exception: the final chunk is the whole file, so any range decrypts that
+  single block.
 - Readers use a small `BufReader` directly over the binary file, never `ArmoredReader` (its seek
   implementation may scan the whole source to find the end of armored text).
 
 Go's `age` exposes the same capability as `DecryptReaderAt` over an `io.ReaderAt`; Rust uses a
 cursor-based `Read + Seek` stream. For one server response the semantics are equivalent.
-The HTTPS layer wraps this synchronous reader into a bounded channel on a blocking worker and
-applies backpressure; a client disconnect cancels the writer.
+The HTTPS layer holds one stream concurrency permit across sidecar decryption, opening, sizing and
+the streaming worker, and wraps the synchronous reader into a bounded channel on that worker for
+backpressure. A client disconnect is observed on the next channel send (within one chunk), at
+which point the worker stops and releases its permit; it does not interrupt a chunk already
+being decrypted.
 
 Partial verification is limited by design: a ranged read authenticates the final chunk used for
 sizing and the chunks it decrypts, not the omitted chunks.

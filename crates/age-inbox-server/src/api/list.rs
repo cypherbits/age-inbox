@@ -57,13 +57,24 @@ async fn list_service(
         for relative_path in payloads {
             let payload = match resolve_payload(&vault_dir, &relative_path) {
                 Ok(path) => path,
-                Err(age_inbox::InboxError::FileNotFound) => continue,
+                Err(
+                    error @ (age_inbox::InboxError::FileNotFound
+                    | age_inbox::InboxError::InvalidSubpath
+                    | age_inbox::InboxError::InvalidPayloadPath),
+                ) => {
+                    tracing::warn!(vault = %vault_name, file = %relative_path, error = %error, "Legacy non-portable or invalid path skipped in list");
+                    continue;
+                }
                 Err(error) => return Err(ApiError::from(error)),
             };
             let sidecar = match resolve_sidecar(&vault_dir, &payload) {
                 Ok(Some(path)) => path,
                 Ok(None) => {
                     tracing::warn!(vault = %vault_name, file = %relative_path, "Metadata sidecar missing; skipping");
+                    continue;
+                }
+                Err(error @ age_inbox::InboxError::InvalidSubpath) => {
+                    tracing::warn!(vault = %vault_name, file = %relative_path, error = %error, "Invalid metadata sidecar path; skipping");
                     continue;
                 }
                 Err(error) => return Err(ApiError::from(error)),
@@ -152,15 +163,27 @@ async fn raw_list_service(state: &AppState, name: &str) -> Result<Vec<FileEntry>
         for relative_path in payloads {
             let payload = match resolve_payload(&vault_dir, &relative_path) {
                 Ok(path) => path,
-                Err(age_inbox::InboxError::FileNotFound) => continue,
+                Err(
+                    error @ (age_inbox::InboxError::FileNotFound
+                    | age_inbox::InboxError::InvalidSubpath
+                    | age_inbox::InboxError::InvalidPayloadPath),
+                ) => {
+                    tracing::warn!(vault = %vault_name, file = %relative_path, error = %error, "Legacy non-portable or invalid path skipped in raw list");
+                    continue;
+                }
                 Err(error) => return Err(ApiError::from(error)),
             };
-            match resolve_sidecar(&vault_dir, &payload).map_err(ApiError::from)? {
-                Some(_) => {}
-                None => {
+            match resolve_sidecar(&vault_dir, &payload) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
                     tracing::warn!(vault = %vault_name, file = %relative_path, "Metadata sidecar missing; skipping raw list entry");
                     continue;
                 }
+                Err(error @ age_inbox::InboxError::InvalidSubpath) => {
+                    tracing::warn!(vault = %vault_name, file = %relative_path, error = %error, "Invalid metadata sidecar path; skipping raw list entry");
+                    continue;
+                }
+                Err(error) => return Err(ApiError::from(error)),
             }
             let size = ciphertext_size(&payload).map_err(ApiError::from)?;
             entries.push(FileEntry {

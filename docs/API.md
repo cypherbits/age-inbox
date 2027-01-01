@@ -10,7 +10,8 @@ to the OpenAPI document. Behavioral details and flows are in [`PROTOCOL.md`](PRO
 versions.
 
 - **v2 (`/v2/inbox...`)** — recommended for new clients: structured errors, query `path` parameter
-  for nested paths, explicit `plaintext_size` / `ciphertext_size`, JSON 416 with `Content-Range`.
+  for nested paths, explicit `plaintext_size` / `ciphertext_size`, custom metadata nested under
+  `extended`, and JSON 416 with `Content-Range`.
 - **v1 (`/inbox...`)** — legacy compatibility routes, original response shapes and wildcard paths.
 
 Both versions operate on the same vaults and process-wide unlock state. There is no per-client

@@ -39,22 +39,47 @@ fn collect_refs<'a>(value: &'a Value, refs: &mut Vec<&'a str>) {
     }
 }
 
-fn router_paths() -> HashSet<String> {
-    let source =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/api/mod.rs"))
-            .unwrap();
-    let mut paths = HashSet::new();
-    let mut rest = source.as_str();
+fn collect_routes(block: &str, prefix: &str, routes: &mut HashSet<(String, String)>) {
+    let mut rest = block;
     while let Some(index) = rest.find(".route(") {
         rest = &rest[index + ".route(".len()..];
         let rest_trimmed = rest.trim_start();
         let rest_after_quote = rest_trimmed.strip_prefix('"').expect("route path literal");
         let end = rest_after_quote.find('"').expect("closing route quote");
-        let path = rest_after_quote[..end].replace("{*path}", "{path}");
-        paths.insert(path);
-        rest = &rest_after_quote[end + 1..];
+        let raw_path = &rest_after_quote[..end];
+        let path = format!("{prefix}{}", raw_path.replace("{*path}", "{path}"));
+        let after_path = &rest_after_quote[end + 1..];
+        let next_route = after_path.find(".route(").unwrap_or(after_path.len());
+        let handler = &after_path[..next_route];
+        let mut method: Option<(usize, &str)> = None;
+        for (name, token) in [("get", "get("), ("post", "post("), ("delete", "delete(")] {
+            if let Some(position) = handler.find(token) {
+                if method.is_none_or(|(best, _)| position < best) {
+                    method = Some((position, name));
+                }
+            }
+        }
+        routes.insert((path, method.expect("route handler method").1.to_string()));
+        rest = after_path;
     }
-    paths
+}
+
+fn router_routes() -> HashSet<(String, String)> {
+    let source =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/api/mod.rs"))
+            .unwrap();
+    let v1_start = source.find("let v1 = Router::new()").expect("v1 router");
+    let v2_start = source.find("let v2 = Router::new()").expect("v2 router");
+    let v1_block = &source[v1_start..v2_start];
+    let v2_tail = &source[v2_start..];
+    let v2_end = v2_tail
+        .find(".fallback(v2_not_found)")
+        .expect("v2 fallback");
+    let v2_block = &v2_tail[..v2_end];
+    let mut routes = HashSet::new();
+    collect_routes(v1_block, "", &mut routes);
+    collect_routes(v2_block, "/v2", &mut routes);
+    routes
 }
 
 #[test]
@@ -71,14 +96,21 @@ fn openapi_paths_methods_and_refs_match_the_router_contract() {
     }
 
     let paths = root["paths"].as_mapping().expect("paths mapping");
-    let documented: HashSet<String> = paths
-        .keys()
-        .map(|key| key.as_str().unwrap().to_string())
-        .collect();
+    let mut documented_pairs = HashSet::new();
+    for (path, item) in paths {
+        let path = path.as_str().unwrap().to_string();
+        for method in [
+            "get", "post", "put", "delete", "patch", "head", "options", "trace",
+        ] {
+            if item.get(method).is_some() {
+                documented_pairs.insert((path.clone(), method.to_string()));
+            }
+        }
+    }
     assert_eq!(
-        documented,
-        router_paths(),
-        "OpenAPI and Axum paths diverged"
+        documented_pairs,
+        router_routes(),
+        "OpenAPI paths/methods and Axum routes diverged"
     );
 
     let expected_operations: HashSet<&str> = [
@@ -250,4 +282,29 @@ fn openapi_v2_documents_error_and_range_shapes() {
         .unwrap()
         .contains("Exactly one"));
     assert!(upload["responses"].get("413").is_some());
+
+    for operation in [
+        &root["paths"]["/v2/inbox"]["post"],
+        &root["paths"]["/v2/inbox/{name}/unlock"]["post"],
+    ] {
+        assert_eq!(
+            operation["responses"]["413"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ErrorResV2"
+        );
+    }
+    for operation in [
+        &root["paths"]["/v2/inbox/{name}/metadata"]["get"],
+        &root["paths"]["/v2/inbox/{name}/download"]["get"],
+    ] {
+        assert!(operation["responses"].get("413").is_some());
+    }
+    for operation in [
+        &root["paths"]["/inbox"]["post"],
+        &root["paths"]["/inbox/{name}/unlock"]["post"],
+    ] {
+        let response = &operation["responses"]["400"]["content"];
+        assert!(response.get("application/json").is_some());
+        assert!(response.get("text/plain").is_some());
+        assert!(operation["responses"].get("413").is_some());
+    }
 }

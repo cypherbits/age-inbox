@@ -103,9 +103,10 @@ pub fn delete_payload(vault_dir: &Path, relative_path: &str) -> Result<(), Inbox
 pub fn ciphertext_size(payload_path: &Path) -> Result<u64, InboxError>;
 ```
 
-Names/segments use portable Windows+Unix rules. Existing paths and sidecars are canonicalized
-inside the vault root; symlinks are rejected. Sidecar naming strips exactly one final `.age`
-suffix. `delete_payload` accepts only payload names and removes the adjacent sidecar.
+Names/segments use portable Windows+Unix rules; relative paths reject hidden segments starting
+with `.` because listings skip dotfiles. Existing paths and sidecars are canonicalized inside the
+vault root; symlinks are rejected. Sidecar naming strips exactly one final `.age` suffix.
+`delete_payload` accepts only payload names and removes the adjacent sidecar.
 
 ## `metadata` (`storage-json`)
 

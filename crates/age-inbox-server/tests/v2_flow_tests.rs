@@ -254,20 +254,22 @@ async fn v2_root_upload_uses_explicit_filename_and_returns_storage_path() {
     assert_eq!(list[0]["filename"], "explicit.txt");
 
     // A failing upload with the same query subpath never creates a deposit.
-    let bad_subfolder = v2_upload(
-        &client,
-        &base_url,
-        "root-vault",
-        &[("path", "../escape")],
-        reqwest::multipart::Form::new().part(
-            "file",
-            reqwest::multipart::Part::bytes(b"nope".to_vec()).file_name("x.txt"),
-        ),
-    )
-    .await;
-    let (status, code, _) = error_code(bad_subfolder).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(code, "invalid_path");
+    for bad_path in ["../escape", ".hidden", "docs/.secret"] {
+        let bad_subfolder = v2_upload(
+            &client,
+            &base_url,
+            "root-vault",
+            &[("path", bad_path)],
+            reqwest::multipart::Form::new().part(
+                "file",
+                reqwest::multipart::Part::bytes(b"nope".to_vec()).file_name("x.txt"),
+            ),
+        )
+        .await;
+        let (status, code, _) = error_code(bad_subfolder).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_path}");
+        assert_eq!(code, "invalid_path", "{bad_path}");
+    }
 }
 
 #[tokio::test]
@@ -546,4 +548,69 @@ async fn v2_invalid_utf8_path_returns_structured_json_error() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["code"], "invalid_path", "{endpoint}");
     }
+}
+
+#[tokio::test]
+async fn v2_json_body_limit_maps_to_payload_too_large_and_v1_stays_plain_text() {
+    let (base_url, _dir) = common::setup_app_with_body_limit(256).await;
+    let client = reqwest::Client::new();
+    let large = "x".repeat(4_096);
+    let v2 = client
+        .post(format!("{base_url}/v2/inbox"))
+        .json(&json!({"name": "v", "password": large}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = v2.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "payload_too_large");
+
+    let v1 = client
+        .post(format!("{base_url}/inbox"))
+        .json(&json!({"name": "v", "password": large}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v1.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        v1.headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/plain")),
+        "legacy extractor rejection should remain plain text"
+    );
+    let text = v1.text().await.unwrap();
+    assert!(!text.contains("\"error\""), "{text}");
+}
+
+#[tokio::test]
+async fn v2_fallbacks_are_scoped_and_do_not_change_legacy_unknown_routes() {
+    let (base_url, _dir) = common::setup_app().await;
+    let client = reqwest::Client::new();
+    let v1_missing = client
+        .get(format!("{base_url}/inbox/nope/nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v1_missing.status(), StatusCode::NOT_FOUND);
+    let body = v1_missing.text().await.unwrap();
+    assert!(!body.contains("route_not_found"), "{body}");
+
+    let v1_method = client
+        .put(format!("{base_url}/inbox"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v1_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let body = v1_method.text().await.unwrap();
+    assert!(!body.contains("method_not_allowed"), "{body}");
+
+    let v2_missing = client
+        .get(format!("{base_url}/v2/nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v2_missing.status(), StatusCode::NOT_FOUND);
+    let body: Value = v2_missing.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "route_not_found");
 }

@@ -40,9 +40,10 @@ networks and secure the host/filesystem.
 | Raw download | `allow_download` | No | `GET /v2/inbox/{name}/raw/download?path=` | `/inbox/{name}/raw/download/{path}` |
 | Raw delete | `allow_delete` | No | `DELETE /v2/inbox/{name}/raw/delete?path=` | `/inbox/{name}/raw/delete/{path}` |
 
-Vault names are single portable components; relative paths use `/`, reject empty/`.`/`..` segments
-and backslashes, and resolve inside the canonical vault root without symlink escapes. Only `.age`
-payloads (not `.meta.age`) are valid file targets.
+Vault names are single portable components; relative paths use `/` and reject empty/`.`/`..`/hidden
+segments and backslashes, resolving inside the canonical vault root without symlink escapes. Legacy
+non-portable entries are skipped by listings rather than failing them. Only `.age` payloads (not
+`.meta.age`) are valid file targets.
 
 ## 3. Global unlock semantics (v1 and v2)
 

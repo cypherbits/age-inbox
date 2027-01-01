@@ -55,16 +55,23 @@ fn wildcard_cors_with_credentials_is_rejected_without_panicking() {
         .env_remove("CORS_ALLOWED_HEADERS")
         .env_remove("CORS_EXPOSE_HEADERS")
         .env_remove("CORS_MAX_AGE_SECS")
+        .env_remove("RUST_LOG")
         .output()
         .expect("server process starts");
     assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
     assert!(
-        stderr.contains("Invalid server configuration"),
-        "missing configuration error in stderr: {stderr}"
+        combined.contains("Invalid server configuration"),
+        "missing configuration error in output: {combined}"
     );
     assert!(
-        !stderr.to_ascii_lowercase().contains("panicked"),
-        "server panicked instead of reporting an error: {stderr}"
+        !combined.to_ascii_lowercase().contains("panicked"),
+        "server panicked instead of reporting an error: {combined}"
+    );
+    assert!(
+        combined.contains("Age Inbox startup"),
+        "default RUST_LOG should emit info startup logs: {combined}"
     );
 }
