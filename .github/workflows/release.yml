@@ -76,14 +76,15 @@ jobs:
           version = "${{ steps.resolve_tag.outputs.version }}"
           cargo_toml = Path("Cargo.toml")
           content = cargo_toml.read_text(encoding="utf-8")
+          # The workspace package version is the first line-anchored version.
           updated, count = re.subn(
-              r'(?m)^version\s*=\s*"[^"]+"\s*$',
-              f'version = "{version}"',
+              r'(?ms)(^\[workspace\.package\].*?^version\s*=\s*")[^"]+(")',
+              rf'\g<1>{version}\g<2>',
               content,
               count=1,
           )
           if count != 1:
-              raise SystemExit("Could not update [package].version in Cargo.toml")
+              raise SystemExit("Could not update [workspace.package].version in Cargo.toml")
           cargo_toml.write_text(updated, encoding="utf-8")
           PY
 

@@ -1,0 +1,219 @@
+pub mod delete;
+pub mod download;
+pub mod download_raw;
+mod error;
+mod http_range;
+pub mod list;
+pub mod metadata;
+mod response;
+mod state;
+mod types;
+pub mod upload;
+mod util;
+pub mod vault;
+
+use axum::{
+    extract::DefaultBodyLimit,
+    http::{header, HeaderName, HeaderValue, Method, StatusCode},
+    routing::{delete, get, post},
+    Router,
+};
+use std::{env, str::FromStr, time::Duration};
+use tower_http::cors::{Any, CorsLayer};
+
+pub use error::{ApiError, V1Error};
+pub use state::{spawn_expiry_reaper, AppState, DEFAULT_UNLOCK_DURATION};
+pub use types::{
+    CreateInboxRes, FileMetadata, ListedFile, ListedFileV2, MetadataResV2, RawListedFile,
+    RawListedFileV2, SessionResV2, UploadResV2,
+};
+
+fn env_var(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn get_max_body_size() -> usize {
+    env_var("MAX_UPLOAD_SIZE_BYTES")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1024 * 1024 * 1024)
+}
+
+fn parse_csv(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_bool(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn add_if_missing(target: &mut Vec<HeaderName>, required: HeaderName) {
+    if !target.contains(&required) {
+        target.push(required);
+    }
+}
+
+fn cors_layer_from_env() -> Option<CorsLayer> {
+    let origins_raw = env_var("CORS_ALLOWED_ORIGINS")?;
+    let mut cors = CorsLayer::new();
+
+    if origins_raw == "*" {
+        cors = cors.allow_origin(Any);
+    } else {
+        let origins = parse_csv(&origins_raw)
+            .filter_map(|origin| HeaderValue::from_str(origin).ok())
+            .collect::<Vec<_>>();
+
+        if origins.is_empty() {
+            tracing::warn!(
+                "CORS_ALLOWED_ORIGINS is set but contains no valid origins; CORS disabled"
+            );
+            return None;
+        }
+
+        cors = cors.allow_origin(origins);
+    }
+
+    if let Some(methods_raw) = env_var("CORS_ALLOWED_METHODS") {
+        if methods_raw == "*" {
+            cors = cors.allow_methods(Any);
+        } else {
+            let methods = parse_csv(&methods_raw)
+                .filter_map(|method| Method::from_str(method).ok())
+                .collect::<Vec<_>>();
+
+            if !methods.is_empty() {
+                cors = cors.allow_methods(methods);
+            }
+        }
+    }
+
+    if let Some(headers_raw) = env_var("CORS_ALLOWED_HEADERS") {
+        if headers_raw == "*" {
+            cors = cors.allow_headers(Any);
+        } else {
+            let mut headers = parse_csv(&headers_raw)
+                .filter_map(|header_name| HeaderName::from_str(header_name).ok())
+                .collect::<Vec<_>>();
+
+            // Keep Range downloads and multipart/json uploads usable from browsers.
+            add_if_missing(&mut headers, header::CONTENT_TYPE);
+            add_if_missing(&mut headers, header::RANGE);
+
+            if !headers.is_empty() {
+                cors = cors.allow_headers(headers);
+            }
+        }
+    }
+
+    if let Some(expose_raw) = env_var("CORS_EXPOSE_HEADERS") {
+        let mut expose_headers = parse_csv(&expose_raw)
+            .filter_map(|header_name| HeaderName::from_str(header_name).ok())
+            .collect::<Vec<_>>();
+        add_if_missing(&mut expose_headers, header::CONTENT_DISPOSITION);
+        add_if_missing(&mut expose_headers, header::CONTENT_RANGE);
+        add_if_missing(&mut expose_headers, header::ACCEPT_RANGES);
+        if !expose_headers.is_empty() {
+            cors = cors.expose_headers(expose_headers);
+        }
+    }
+
+    if let Some(credentials_raw) = env_var("CORS_ALLOW_CREDENTIALS") {
+        if parse_bool(&credentials_raw) {
+            cors = cors.allow_credentials(true);
+        }
+    }
+
+    if let Some(max_age_raw) = env_var("CORS_MAX_AGE_SECS") {
+        if let Ok(max_age) = max_age_raw.parse::<u64>() {
+            cors = cors.max_age(Duration::from_secs(max_age));
+        }
+    }
+
+    Some(cors)
+}
+
+async fn v2_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "route_not_found", "Route not found")
+}
+
+async fn v2_method_not_allowed() -> ApiError {
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "Method not allowed",
+    )
+}
+
+fn versioned_routers() -> (Router<AppState>, Router<AppState>) {
+    let v1 = Router::new()
+        .route("/inbox", post(vault::create_v1))
+        .route("/inbox/{name}/config", get(vault::config_v1))
+        .route("/inbox/{name}/upload", post(upload::upload_root_v1))
+        .route("/inbox/{name}/upload/{*path}", post(upload::upload_path_v1))
+        .route("/inbox/{name}/unlock", post(vault::unlock_v1))
+        .route("/inbox/{name}/lock", post(vault::lock_v1))
+        .route("/inbox/{name}/list", get(list::list_v1))
+        .route("/inbox/{name}/download/{*path}", get(download::download_v1))
+        .route("/inbox/{name}/metadata/{*path}", get(metadata::metadata_v1))
+        .route("/inbox/{name}/delete/{*path}", delete(delete::delete_v1))
+        .route("/inbox/{name}/raw/list", get(list::raw_list_v1))
+        .route(
+            "/inbox/{name}/raw/download/{*path}",
+            get(download_raw::download_raw_v1),
+        )
+        .route(
+            "/inbox/{name}/raw/delete/{*path}",
+            delete(delete::delete_raw_v1),
+        );
+
+    let v2 = Router::new()
+        .route("/v2/inbox", post(vault::create_v2))
+        .route("/v2/inbox/{name}/config", get(vault::config_v2))
+        .route("/v2/inbox/{name}/upload", post(upload::upload_v2))
+        .route("/v2/inbox/{name}/unlock", post(vault::unlock_v2))
+        .route("/v2/inbox/{name}/lock", post(vault::lock_v2))
+        .route("/v2/inbox/{name}/list", get(list::list_v2))
+        .route("/v2/inbox/{name}/download", get(download::download_v2))
+        .route("/v2/inbox/{name}/metadata", get(metadata::metadata_v2))
+        .route("/v2/inbox/{name}/delete", delete(delete::delete_v2))
+        .route("/v2/inbox/{name}/raw/list", get(list::raw_list_v2))
+        .route(
+            "/v2/inbox/{name}/raw/download",
+            get(download_raw::download_raw_v2),
+        )
+        .route("/v2/inbox/{name}/raw/delete", delete(delete::delete_raw_v2))
+        .fallback(v2_not_found)
+        .method_not_allowed_fallback(v2_method_not_allowed);
+
+    (v1, v2)
+}
+
+/// Builds the router using `MAX_UPLOAD_SIZE_BYTES` from the environment.
+pub fn router(state: AppState) -> Router {
+    router_with_max_body_size(state, get_max_body_size())
+}
+
+/// Builds the router with an explicit body limit (useful for embedders and
+/// tests that exercise the 413 path).
+pub fn router_with_max_body_size(state: AppState, max_body_size: usize) -> Router {
+    let (v1, v2) = versioned_routers();
+    let router = v1
+        .merge(v2)
+        .layer(DefaultBodyLimit::max(max_body_size))
+        .with_state(state);
+
+    if let Some(cors_layer) = cors_layer_from_env() {
+        tracing::info!("CORS enabled via environment variables");
+        router.layer(cors_layer)
+    } else {
+        router
+    }
+}

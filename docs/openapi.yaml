@@ -1,41 +1,1312 @@
-openapi: 3.0.3
+openapi: 3.1.1
 info:
   title: Age Inbox API
-  description: >
-    A REST API for creating Age-encrypted, password-protected file inboxes. Supports encrypted
-    metadata, subfolders created on demand, raw (locked) ciphertext access and HTTP Range requests.
+  version: 2.0.0
+  summary: Password-protected age-encrypted drop-off inboxes
+  description: |
+    Age Inbox stores age-encrypted payloads (`.age`) and encrypted JSON metadata sidecars
+    (`.meta.age`) inside named vaults. The server encrypts uploads for the vault recipient.
+    Encryption happens server-side, so this is not end-to-end encryption and the public key is
+    not an upload credential.
 
+    ## API versions
 
-    Authentication model: there is no transport-level auth. Every request re-reads the vault's
-    `.inbox-age.config`, so the per-vault permission flags apply immediately to the next request.
-    Read operations on decrypted content additionally require an unlock session created by
-    `POST /inbox/{name}/unlock`, which lives in server memory for one hour.
+    * The legacy routes under `/inbox` are kept for existing clients. They use the
+      `{"error":"message"}` error envelope, plain-text `416` responses, wildcard path
+      captures and legacy size names (`size` and `/metadata.filesize` are ciphertext bytes).
+    * The `/v2` routes are the documented contract for new clients. They use query parameter
+      `path` for nested paths, stable error codes in `{"error":{"code","message"}}`,
+      unambiguous `ciphertext_size` / `plaintext_size` fields and JSON `416` errors. Both
+      versions share the same vault data, process-wide unlock state and permissions.
 
+    ## Unlock model
 
-    Size semantics: `size` in the listing endpoints and `filesize` in `GET /metadata` are the
-    **ciphertext** sizes on disk. The metadata sidecar itself records the **plaintext** byte count,
-    which is what the Range total in `GET /download` is computed from.
-  version: 1.5.0
+    There is no per-client token. `POST /{version}/inbox/{name}/unlock` verifies the password
+    and opens an in-memory one-hour window **for that vault across the whole server process**.
+    Any client that can reach the server can perform allowed unlocked operations during that
+    window. `lock` closes the window for everyone. Expired entries are rejected and evicted,
+    including by a background reaper. Permissions are re-read from `.inbox-age.config` on
+    every request and missing or malformed permissions fail closed.
+
+    ## Contract versions and compatibility
+
+    Vault files and key derivation are stable and are not changed by this HTTP version.
+    The canonical specification is `docs/SPECIFICATION.md`.
   license:
     name: MIT
 servers:
   - url: http://127.0.0.1:3000
-    description: Local development server
+    description: Local server (HTTPS is available with the --https flag)
+tags:
+  - name: Vaults
+  - name: Sessions
+  - name: Files
+  - name: Raw
+paths:
+  /inbox:
+    post:
+      operationId: createInbox
+      tags: [Vaults]
+      summary: Create a vault (legacy v1)
+      description: Creates a vault and returns its X25519 public recipient. The public key is informational and is not required to upload. Unknown JSON fields return a plain-text 422 from the JSON extractor.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateInboxRequest'
+      responses:
+        '200':
+          description: Vault created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateInboxResponse'
+        '400':
+          description: Invalid vault name or malformed JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '409':
+          description: Vault already exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '415':
+          description: Missing application/json content type (extractor response).
+        '422':
+          description: Structurally invalid JSON such as an unknown field (extractor response).
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/config:
+    get:
+      operationId: getVaultConfig
+      tags: [Vaults]
+      summary: Read vault permissions (legacy v1)
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      responses:
+        '200':
+          description: Public permission policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VaultConfigResponse'
+        '400':
+          description: Invalid vault name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault directory or config file missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/upload:
+    post:
+      operationId: uploadFileRoot
+      tags: [Files]
+      summary: Upload a file to the vault root (legacy v1)
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UploadForm'
+      responses:
+        '200':
+          description: File encrypted, stored and published.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          description: Invalid name, malformed multipart, missing or repeated file/filename, or invalid metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: Upload disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '413':
+          description: A non-file field exceeded 64 KiB, serialized metadata exceeded 256 KiB, or the request body limit was exceeded. The body limit is configurable with MAX_UPLOAD_SIZE_BYTES.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '415':
+          description: Content-Type is not multipart/form-data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/upload/{path}:
+    post:
+      operationId: uploadFilePath
+      tags: [Files]
+      summary: Upload into a subfolder (legacy v1)
+      description: Legacy wildcard path capture. The path is `/`-separated, relative and validated segment by segment. Prefer `POST /v2/inbox/{name}/upload?path=...`.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/RelativePathPathV1'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UploadForm'
+      responses:
+        '200':
+          description: File encrypted, stored and published.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          description: Invalid name/path, malformed multipart, missing or repeated file/filename, or invalid metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: Upload or subfolders disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '413':
+          description: Field, metadata or request body size limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '415':
+          description: Content-Type is not multipart/form-data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/unlock:
+    post:
+      operationId: unlockVault
+      tags: [Sessions]
+      summary: Open or refresh the process-wide vault unlock (legacy v1)
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UnlockRequest'
+      responses:
+        '200':
+          description: Vault unlocked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          description: Invalid vault name or malformed JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '401':
+          description: Wrong password.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: Lock/unlock disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '415':
+          description: Missing application/json content type (extractor response).
+        '422':
+          description: Invalid JSON structure (extractor response).
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/lock:
+    post:
+      operationId: lockVault
+      tags: [Sessions]
+      summary: Close the process-wide vault unlock (legacy v1)
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      responses:
+        '200':
+          description: Vault locked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          description: Invalid vault name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: Lock/unlock disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault/config missing or nothing was unlocked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/list:
+    get:
+      operationId: listFiles
+      tags: [Files]
+      summary: List payloads with decrypted metadata (legacy v1)
+      description: Requires an active process-wide unlock. Payloads without a decryptable sidecar are skipped.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      responses:
+        '200':
+          description: Payload list where `size` is ciphertext size on disk.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ListedFileV1'
+        '400':
+          description: Invalid vault name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '401':
+          description: Vault locked or unlock expired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: List disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/download/{path}:
+    get:
+      operationId: downloadFile
+      tags: [Files]
+      summary: Download decrypted content (legacy v1)
+      description: |
+        Legacy wildcard path capture. Requires both `allow_download` and an active unlock.
+        A decryptable metadata sidecar is required. The plaintext size for ranges is obtained
+        by authenticating the age payload's final chunk, not from sidecar `filesize`.
+        Single byte ranges only; multiple ranges, unknown units, invalid syntax and `If-Range`
+        are ignored with a full `200` response.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/RelativePathPathV1'
+        - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: Full decrypted payload stream.
+          headers:
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial decrypted content.
+          headers:
+            Content-Range:
+              $ref: '#/components/headers/ContentRangePlaintext'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid path or not an encrypted payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '401':
+          description: Vault locked or unlock expired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: Download disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault, config or payload missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '416':
+          $ref: '#/components/responses/RangeNotSatisfiableV1'
+        '500':
+          description: Missing metadata sidecar or storage/crypto failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+  /inbox/{name}/metadata/{path}:
+    get:
+      operationId: getFileMetadata
+      tags: [Files]
+      summary: Read decrypted metadata (legacy v1)
+      description: Requires `allow_metadata` and an active unlock. The legacy response overwrites `filesize` with the ciphertext size on disk.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/RelativePathPathV1'
+      responses:
+        '200':
+          description: Decrypted metadata; `filesize` is ciphertext size in this legacy response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileMetadataV1'
+        '400':
+          description: Invalid path or not an encrypted payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '401':
+          description: Vault locked or unlock expired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: Metadata access disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault, payload or metadata sidecar missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/delete/{path}:
+    delete:
+      operationId: deleteFile
+      tags: [Files]
+      summary: Delete a payload and sidecar (legacy v1)
+      description: Requires `allow_delete` and a non-expired unlock. Payload `.age` paths only. Legacy clients receive `403` when locked or expired.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/RelativePathPathV1'
+      responses:
+        '200':
+          description: Deleted; empty body.
+        '400':
+          description: Invalid name/path or path is not a payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: Vault locked/expired or delete disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault, config or payload not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/raw/list:
+    get:
+      operationId: listFilesRaw
+      tags: [Raw]
+      summary: List ciphertext payloads (legacy v1)
+      description: No unlock required. Only payloads with an existing sidecar are returned.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      responses:
+        '200':
+          description: Payload paths with ciphertext sizes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RawListedFileV1'
+        '400':
+          description: Invalid vault name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: List disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/raw/download/{path}:
+    get:
+      operationId: downloadFileRaw
+      tags: [Raw]
+      summary: Download ciphertext (legacy v1)
+      description: No unlock required; requires `allow_download`. Ranges apply to ciphertext bytes. Unknown units, multiple ranges, malformed ranges and `If-Range` are ignored with a full 200.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/RelativePathPathV1'
+        - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: Encrypted file bytes.
+          headers:
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial ciphertext.
+          headers:
+            Content-Range:
+              $ref: '#/components/headers/ContentRangeCiphertext'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid name/path or not an encrypted payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: Download disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault, config or payload missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '416':
+          $ref: '#/components/responses/RangeNotSatisfiableV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /inbox/{name}/raw/delete/{path}:
+    delete:
+      operationId: deleteFileRaw
+      tags: [Raw]
+      summary: Delete ciphertext without unlock (legacy v1)
+      description: No unlock required; requires `allow_delete`. Only payload `.age` paths are accepted; the adjacent sidecar is removed too.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/RelativePathPathV1'
+      responses:
+        '200':
+          description: Deleted; empty body.
+        '400':
+          description: Invalid name/path or path is not a payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '403':
+          description: Delete disabled by vault permissions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '404':
+          description: Vault, config or payload not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV1'
+        '500':
+          $ref: '#/components/responses/InternalErrorV1'
+  /v2/inbox:
+    post:
+      operationId: createInboxV2
+      tags: [Vaults]
+      summary: Create a vault
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateInboxRequest'
+      responses:
+        '200':
+          description: Vault created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateInboxResponse'
+        '400':
+          description: Invalid vault name or malformed JSON (`invalid_json` or `invalid_name`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '409':
+          description: Vault already exists (`vault_exists`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '415':
+          description: Missing application/json content type (`unsupported_media_type`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '422':
+          description: Unknown or missing JSON fields (`invalid_request`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/config:
+    get:
+      operationId: getVaultConfigV2
+      tags: [Vaults]
+      summary: Read vault permissions
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      responses:
+        '200':
+          description: Public permission policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VaultConfigResponse'
+        '400':
+          description: Invalid vault name (`invalid_name`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault or config missing (`vault_not_found`, `vault_config_missing`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/upload:
+    post:
+      operationId: uploadFileV2
+      tags: [Files]
+      summary: Upload a file (root or subfolder)
+      description: |
+        Streams one multipart `file` part into age encryption using the vault recipient. The
+        storage names `drop-<32 hex>.age` and `drop-<32 hex>.meta.age` are generated by the
+        server. Exactly one `file` part is required. Reserved fields (`filename`, `origin`,
+        `extended`) may appear once; unknown named fields become string entries in encrypted
+        metadata. `filename` takes precedence over the file part's filename; an empty `filename`
+        falls back to the part filename. A non-file field is limited to 64 KiB, serialized
+        metadata to 256 KiB, and the request body to `MAX_UPLOAD_SIZE_BYTES` (1 GiB default).
+        Payload and sidecar are published sidecar-first without overwriting existing files.
+        Uploads do not require unlock; `allow_upload` and (for subfolders) `allow_subfolders` gate them.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/UploadPathQuery'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UploadForm'
+      responses:
+        '200':
+          description: File stored. The returned path is relative to the vault.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadResponseV2'
+        '400':
+          description: Invalid name/path/query, malformed multipart, missing/repeated file or filename, or invalid metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Upload or subfolders disabled (`permission_denied`, `subfolders_not_allowed`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '413':
+          description: Field, metadata or request body limit exceeded (`payload_too_large`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '415':
+          description: Content-Type is not multipart/form-data (`unsupported_media_type`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/unlock:
+    post:
+      operationId: unlockVaultV2
+      tags: [Sessions]
+      summary: Open or refresh the process-wide vault unlock
+      description: Verifies the password by deterministic key derivation and opens an in-memory window (one hour by default) for all clients of this server process. Returns no token.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UnlockRequest'
+      responses:
+        '200':
+          description: Vault unlocked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionResponseV2'
+        '400':
+          description: Invalid vault name or malformed JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '401':
+          description: Wrong password (`invalid_password`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Lock/unlock disabled (`permission_denied`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '415':
+          description: Missing application/json content type (`unsupported_media_type`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '422':
+          description: Invalid JSON structure (`invalid_request`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/lock:
+    post:
+      operationId: lockVaultV2
+      tags: [Sessions]
+      summary: Immediately close the process-wide vault unlock
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      responses:
+        '200':
+          description: Vault locked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          description: Invalid vault name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Lock/unlock disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault missing (`vault_not_found`) or no active unlock (`vault_not_unlocked`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/list:
+    get:
+      operationId: listFilesV2
+      tags: [Files]
+      summary: List payloads in an unlocked vault
+      description: Requires an active unlock and `allow_list`. If `allow_metadata` is false, original `filename` and `origin` are returned as null without decrypting sidecars. Payloads without an existing sidecar are skipped.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      responses:
+        '200':
+          description: List of payloads with ciphertext sizes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ListedFileV2'
+        '400':
+          description: Invalid vault name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '401':
+          description: Vault locked or unlock expired (`vault_locked`, `vault_unlock_expired`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: List disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/download:
+    get:
+      operationId: downloadFileV2
+      tags: [Files]
+      summary: Stream decrypted content with optional byte range
+      description: |
+        Requires `allow_download`, an active unlock and an existing sidecar. If
+        `allow_metadata` is false the sidecar is not decrypted and the original metadata filename is not exposed; the
+        attachment name falls back to the stored drop name. Range totals and bounds refer to
+        plaintext bytes and are derived from the authenticated payload, never from sidecar
+        `filesize`. For binary `.age` files, the reader seeks over ciphertext directly: obtaining
+        the length authenticates the final age chunk, and serving a range decrypts only chunks
+        intersecting the range. A full 200 response streams sequentially. Single byte ranges
+        return `206`; valid but unsatisfiable ranges return JSON `416` with
+        `Content-Range: bytes */N`. Unknown units, multi-range requests, malformed syntax and
+        requests carrying `If-Range` are ignored with a full `200`. The mode is read/authenticated
+        for requested and final chunks; omitted chunks are not verified.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/FilePathQuery'
+        - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: Full decrypted payload stream.
+          headers:
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial decrypted content.
+          headers:
+            Content-Range:
+              $ref: '#/components/headers/ContentRangePlaintext'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid query/path or not a payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '401':
+          description: Vault locked or unlock expired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Download disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault, config, payload or sidecar missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '416':
+          $ref: '#/components/responses/RangeNotSatisfiableV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/metadata:
+    get:
+      operationId: getFileMetadataV2
+      tags: [Files]
+      summary: Read decrypted metadata with explicit size fields
+      description: Requires `allow_metadata` and an active unlock. `plaintext_size` is the optional value recorded in the sidecar; `ciphertext_size` is the payload length on disk.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/FilePathQuery'
+      responses:
+        '200':
+          description: Decrypted metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileMetadataV2'
+        '400':
+          description: Invalid query/path or not a payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '401':
+          description: Vault locked or unlock expired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Metadata access disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault, payload or sidecar missing (`metadata_not_found` for a missing sidecar).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/delete:
+    delete:
+      operationId: deleteFileV2
+      tags: [Files]
+      summary: Delete a payload and its sidecar
+      description: Requires `allow_delete` and a non-expired active unlock. Only `.age` payload paths are accepted; metadata sidecars cannot be targeted directly.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/FilePathQuery'
+      responses:
+        '200':
+          description: Deleted; empty body.
+        '400':
+          description: Invalid query/path or not a payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '401':
+          description: Vault locked or unlock expired (`vault_locked`, `vault_unlock_expired`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Delete disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault, config or payload missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/raw/list:
+    get:
+      operationId: listFilesRawV2
+      tags: [Raw]
+      summary: List ciphertext payloads without unlock
+      description: Requires `allow_list`; no unlock is required. Only payloads with an existing sidecar are returned.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+      responses:
+        '200':
+          description: Payload paths with ciphertext sizes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RawListedFileV2'
+        '400':
+          description: Invalid vault name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: List disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/raw/download:
+    get:
+      operationId: downloadFileRawV2
+      tags: [Raw]
+      summary: Download ciphertext with optional byte range
+      description: Requires `allow_download`; no unlock is required. Range offsets and totals refer to ciphertext bytes on disk. Same RFC 9110 single-range decisions as decrypted download; 416 uses the JSON error envelope with the `Content-Range` header set to `bytes */N`.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/FilePathQuery'
+        - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: Encrypted file bytes.
+          headers:
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial ciphertext.
+          headers:
+            Content-Range:
+              $ref: '#/components/headers/ContentRangeCiphertext'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid query/path or not a payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Download disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault, config or payload missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '416':
+          $ref: '#/components/responses/RangeNotSatisfiableV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/raw/delete:
+    delete:
+      operationId: deleteFileRawV2
+      tags: [Raw]
+      summary: Delete ciphertext without unlock
+      description: Requires `allow_delete`; no unlock is required. Only payload `.age` paths are accepted; the adjacent sidecar is removed too.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/FilePathQuery'
+      responses:
+        '200':
+          description: Deleted; empty body.
+        '400':
+          description: Invalid query/path or not a payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Delete disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault, config or payload missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
 components:
+  parameters:
+    VaultNamePath:
+      name: name
+      in: path
+      required: true
+      description: Vault name; one portable path component (no separators, dot segments or platform-reserved names).
+      schema:
+        type: string
+    RelativePathPathV1:
+      name: path
+      in: path
+      required: true
+      description: Legacy wildcard path capture (relative `/`-separated payload path). It must not contain dot segments, backslashes, empty segments or escape the vault. Use the v2 query parameter for new clients.
+      schema:
+        type: string
+    FilePathQuery:
+      name: path
+      in: query
+      required: true
+      description: Relative `/`-separated encrypted payload path inside the vault (must end in `.age` and not `.meta.age`).
+      schema:
+        type: string
+    UploadPathQuery:
+      name: path
+      in: query
+      required: false
+      description: Optional `/`-separated relative subfolder under the vault. Requires `allow_subfolders`.
+      schema:
+        type: string
+    Range:
+      name: Range
+      in: header
+      required: false
+      description: Single `bytes=` range such as `bytes=0-1023`, `bytes=1024-` or `bytes=-500`. Unknown units, multiple ranges, malformed syntax and requests with `If-Range` are ignored with 200.
+      schema:
+        type: string
+  headers:
+    ContentDisposition:
+      description: Attachment disposition with safe ASCII fallback and RFC 6266 UTF-8 `filename*` when needed.
+      schema:
+        type: string
+    AcceptRanges:
+      description: Always `bytes`.
+      schema:
+        type: string
+    ContentLength:
+      description: Exact number of bytes in the response body.
+      schema:
+        type: string
+    ContentRangePlaintext:
+      description: Inclusive plaintext byte range and authenticated plaintext total, for example `bytes 0-1023/34912`.
+      schema:
+        type: string
+    ContentRangeCiphertext:
+      description: Inclusive ciphertext byte range and ciphertext total, for example `bytes 0-1023/35120`.
+      schema:
+        type: string
+  responses:
+    InternalErrorV1:
+      description: Storage, crypto or configuration failure using the legacy error envelope.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResV1'
+    InternalErrorV2:
+      description: Storage, crypto or configuration failure (`invalid_vault_config`, `vault_permissions_missing`, `storage_error`, `crypto_error`, `metadata_error` or `internal_error`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResV2'
+    RangeNotSatisfiableV1:
+      description: Legacy plain-text 416 response.
+      headers:
+        Content-Range:
+          description: Unsatisfied range, for example `bytes */4096`.
+          schema:
+            type: string
+      content:
+        text/plain:
+          schema:
+            type: string
+            const: Range not satisfiable
+    RangeNotSatisfiableV2:
+      description: Satisfiable range syntax that cannot be satisfied; JSON error envelope plus Content-Range.
+      headers:
+        Content-Range:
+          description: Unsatisfied range, for example `bytes */4096`.
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResV2'
   schemas:
-    GenericRes:
+    ErrorResV1:
       type: object
-      properties:
-        message:
-          type: string
-    ErrorRes:
-      type: object
+      additionalProperties: false
+      required: [error]
       properties:
         error:
           type: string
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable error code such as `invalid_name`, `invalid_path`, `invalid_query`, `vault_locked`, `vault_unlock_expired`, `permission_denied`, `invalid_password`, `range_not_satisfiable`, `payload_too_large`, `unsupported_media_type`, `invalid_json`, `invalid_request`, `route_not_found` or `method_not_allowed`.
+        message:
+          type: string
+    ErrorResV2:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
     VaultPermissions:
       type: object
-      description: Granular permission flags controlling which operations are allowed on a vault. All flags default to true except `allow_subfolders` (false).
+      additionalProperties: false
+      description: All seven flags are mandatory in stored configurations and responses.
       required:
         - allow_subfolders
         - allow_upload
@@ -47,894 +1318,197 @@ components:
       properties:
         allow_subfolders:
           type: boolean
-          description: Whether uploads to subdirectories are allowed.
         allow_upload:
           type: boolean
-          description: Whether file uploads to the vault are allowed.
         allow_download:
           type: boolean
-          description: Whether downloading is allowed. Applies to both decrypted downloads and `raw/download`.
         allow_list:
           type: boolean
-          description: Whether listing vault files is allowed. Applies to both `list` and `raw/list`.
         allow_delete:
           type: boolean
-          description: Whether file deletion is allowed. Applies to both `delete` and `raw/delete`.
         allow_metadata:
           type: boolean
-          description: Whether accessing decrypted file metadata is allowed.
         allow_lock_unlock:
           type: boolean
-          description: Whether lock and unlock operations are allowed.
+    VaultConfigResponse:
+      type: object
+      additionalProperties: false
+      required: [permissions]
+      properties:
+        permissions:
+          $ref: '#/components/schemas/VaultPermissions'
     CreateInboxPermissions:
       type: object
-      description: Optional permission overrides for vault creation. Any omitted field falls back to the server default. Unknown fields are rejected with 422.
+      additionalProperties: false
+      description: Optional permission overrides. Omitted flags use the server defaults (all true except allow_subfolders=false).
       properties:
         allow_subfolders:
           type: boolean
-          description: Whether uploads to subdirectories are allowed. Default is false.
         allow_upload:
           type: boolean
-          description: Whether file uploads to the vault are allowed. Default is true.
         allow_download:
           type: boolean
-          description: Whether downloading is allowed. Default is true.
         allow_list:
           type: boolean
-          description: Whether listing vault files is allowed. Default is true.
         allow_delete:
           type: boolean
-          description: Whether file deletion is allowed. Default is true.
         allow_metadata:
           type: boolean
-          description: Whether accessing decrypted file metadata is allowed. Default is true.
         allow_lock_unlock:
           type: boolean
-          description: Whether lock and unlock operations are allowed. Default is true.
-    FileMetadata:
+    CreateInboxRequest:
       type: object
-      description: Decrypted metadata stored in the `.meta.age` sidecar. `filename`, `origin` and `filesize` are first-class; every other multipart field is flattened in as a string.
+      additionalProperties: false
+      required: [name, password]
       properties:
+        name:
+          type: string
+          description: Portable single path component; no `/`, `\\`, dot segments, NUL/control characters, Windows forbidden characters or reserved device names.
+        password:
+          type: string
+          description: Password used for deterministic Argon2id + X25519 key derivation. Never stored.
+        permissions:
+          $ref: '#/components/schemas/CreateInboxPermissions'
+    CreateInboxResponse:
+      type: object
+      additionalProperties: false
+      required: [success, public_key]
+      properties:
+        success:
+          type: boolean
+        public_key:
+          type: string
+          description: Classic age X25519 recipient (`age1...`). Returned only at creation; not required for uploads.
+    MessageResponse:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        message:
+          type: string
+    SessionResponseV2:
+      type: object
+      additionalProperties: false
+      required: [message, expires_in_seconds]
+      properties:
+        message:
+          type: string
+        expires_in_seconds:
+          type: integer
+          minimum: 0
+    UnlockRequest:
+      type: object
+      additionalProperties: false
+      required: [password]
+      properties:
+        password:
+          type: string
+    UploadForm:
+      type: object
+      description: Multipart upload. Exactly one `file` part. Reserved fields are single-occurrence; unknown named fields become encrypted metadata string entries.
+      required: [file]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Binary payload. Its multipart filename is the fallback when `filename` is absent or empty.
         filename:
           type: string
-          nullable: true
+          description: Explicit original filename; must not be empty after fallback or contain control characters. Stored encrypted in the sidecar.
         origin:
           type: string
-          nullable: true
-        filesize:
-          type: integer
-          format: uint64
-          description: >
-            Size in bytes. In `GET /metadata` responses this is the encrypted `.age` file size on
-            disk (the handler overwrites the value stored in the sidecar).
+          description: Free-form source string stored encrypted.
+        extended:
+          type: string
+          description: JSON object merged into encrypted metadata; cannot replace `filename`, `origin` or `filesize` and cannot collide with another named field. Non-file fields are limited to 64 KiB and total serialized metadata to 256 KiB.
       additionalProperties: true
-    ListedFile:
+    UploadResponseV2:
       type: object
+      additionalProperties: false
+      required: [path, plaintext_size]
       properties:
         path:
           type: string
-          description: Storage path of the encrypted payload, relative to the vault root (for example `drop-9f2c....age`).
+          description: Server-generated storage path relative to the vault root.
+        plaintext_size:
+          type: integer
+          minimum: 0
+    ListedFileV1:
+      type: object
+      required: [path, size]
+      properties:
+        path:
+          type: string
         filename:
-          type: string
-          nullable: true
-          description: Original filename recorded in metadata (basename only).
+          type: [string, 'null']
         origin:
-          type: string
-          nullable: true
+          type: [string, 'null']
         size:
           type: integer
-          format: uint64
-          description: Size of the encrypted `.age` file on disk, in bytes.
-      required:
-        - path
-        - size
-    RawListedFile:
+          minimum: 0
+          description: Ciphertext bytes on disk (legacy ambiguous name).
+    ListedFileV2:
       type: object
+      additionalProperties: false
+      required: [path, filename, origin, ciphertext_size]
       properties:
         path:
           type: string
-          description: Storage path of the encrypted payload, relative to the vault root.
+        filename:
+          type: [string, 'null']
+        origin:
+          type: [string, 'null']
+        ciphertext_size:
+          type: integer
+          minimum: 0
+    RawListedFileV1:
+      type: object
+      required: [path, size]
+      properties:
+        path:
+          type: string
         size:
           type: integer
-          format: uint64
-          description: Size of the encrypted `.age` file on disk, in bytes.
-      required:
-        - path
-        - size
-  responses:
-    InternalServerError:
-      description: I/O, crypto or serialization failure inside the server. Produced by handlers, so the body uses the standard error shape.
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorRes'
-    RangeNotSatisfiable:
-      description: Range not satisfiable. The body is plain text, not JSON.
-      headers:
-        Content-Range:
-          schema:
-            type: string
-          description: 'Unsatisfied range, for example `bytes */4096`.'
-      content:
-        text/plain:
-          schema:
-            type: string
-            example: Range not satisfiable
-paths:
-  /inbox:
-    post:
-      operationId: createInbox
-      summary: Create a new vault/inbox
-      description: >
-        Derives an Age identity from the provided password and vault name and creates a new vault on
-        disk. Returns the vault's public key, which is the only way to obtain it. The public key is
-        not an upload credential: the upload endpoints encrypt server-side with this recipient, and
-        no endpoint accepts pre-encrypted ciphertext.
-      security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-                - name
-                - password
-              properties:
-                name:
-                  type: string
-                  description: Unique name for the vault. Must not be empty or contain `/`, `\` or `..`.
-                password:
-                  type: string
-                  description: Password used to derive the key with Argon2id. Never stored.
-                permissions:
-                  $ref: '#/components/schemas/CreateInboxPermissions'
-      responses:
-        '200':
-          description: Vault successfully created.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                  public_key:
-                    type: string
-                    description: X25519 recipient key. Returned only here; not required by the upload endpoints, which encrypt server-side.
-        '400':
-          description: Invalid vault name, or malformed JSON.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '409':
-          description: Vault already exists.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '415':
-          description: Missing `application/json` content type.
-        '422':
-          description: Structurally invalid body, for example an unknown field.
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-  /inbox/{name}/config:
-    get:
-      operationId: getVaultConfig
-      summary: Get vault configuration
-      description: Returns the public permission policy of a vault. Does not require authentication and never returns the public key.
-      security: []
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-          description: The name of the vault.
-      responses:
-        '200':
-          description: Vault configuration retrieved successfully.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  permissions:
-                    $ref: '#/components/schemas/VaultPermissions'
-        '400':
-          description: Invalid vault name.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault or its config file not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          description: Config exists but has no `public-key`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-  /inbox/{name}/upload:
-    post:
-      operationId: uploadFileRoot
-      summary: Upload a file to a vault root
-      description: >
-        Encrypts the multipart `file` stream and stores it in the vault root. The server generates the
-        storage name (`drop-<32 hex>.age`); the original filename travels inside the encrypted
-        `.meta.age` sidecar. Uploads are streamed and committed by renaming `.tmp` files into place.
-        No key material is accepted or required: the server encrypts with the recipient from vault
-        configuration, so `allow_upload` is the only access gate.
-      security: []
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-          description: The name of the vault.
-      requestBody:
-        required: true
-        description: Multipart payload containing the binary `file` part plus optional metadata fields.
-        content:
-          'multipart/form-data':
-            schema:
-              type: object
-              required:
-                - file
-              properties:
-                filename:
-                  type: string
-                  description: Optional explicit filename. If omitted or empty, the server uses the multipart `file` part filename.
-                origin:
-                  type: string
-                  description: The source origin string.
-                extended:
-                  type: string
-                  description: A JSON-encoded object of additional metadata fields, merged into the sidecar.
-                file:
-                  type: string
-                  format: binary
-                  description: The binary file to encrypt and save. Its multipart filename is used as fallback when `filename` is missing/empty.
-      responses:
-        '200':
-          description: File successfully encrypted and stored with metadata.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericRes'
-        '400':
-          description: Invalid vault name, malformed multipart payload, or missing filename in both the `filename` field and the file part.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: Upload not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '413':
-          description: A non-file multipart field exceeded the 64 KiB limit.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '415':
-          description: Unsupported media type. Content-Type must be multipart/form-data.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-  /inbox/{name}/upload/{path}:
-    post:
-      operationId: uploadFilePath
-      summary: Upload a file to a subfolder within a vault
-      description: >
-        Encrypts the multipart `file` stream directly into a nested folder inside the vault, creating
-        the subfolder on demand. Fails if the vault configuration disabled nested folders. No key
-        material is required; encryption uses the recipient stored in vault configuration.
-      security: []
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-          description: The name of the vault.
-        - in: path
-          name: path
-          required: true
-          schema:
-            type: string
-          description: The relative subfolder path. Must not contain `..`, a leading `/`, or `\`.
-      requestBody:
-        required: true
-        description: Multipart form with `file` plus optional metadata fields.
-        content:
-          'multipart/form-data':
-            schema:
-              type: object
-              required:
-                - file
-              properties:
-                filename:
-                  type: string
-                  description: Optional explicit filename. If omitted or empty, the server uses the multipart `file` part filename.
-                origin:
-                  type: string
-                extended:
-                  type: string
-                file:
-                  type: string
-                  format: binary
-                  description: The binary file to encrypt and save. Its multipart filename is used as fallback when `filename` is missing/empty.
-      responses:
-        '200':
-          description: File stored within the specified nested folder.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericRes'
-        '400':
-          description: Invalid vault name, invalid subfolder path, malformed multipart payload, or missing filename in both the `filename` field and the file part.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: Subfolders prohibited by configuration or upload not permitted.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '413':
-          description: A non-file multipart field exceeded the 64 KiB limit.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '415':
-          description: Unsupported media type. Content-Type must be multipart/form-data.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-  /inbox/{name}/unlock:
-    post:
-      operationId: unlockVault
-      summary: Temporarily unlock a vault
-      description: >
-        Validates the password by re-deriving the keypair and comparing the public recipient with the
-        stored one, then caches the derived identity in server memory for one hour. The session is
-        shared by all clients of the process and is lost on restart.
-      security: []
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-                - password
-              properties:
-                password:
-                  type: string
-      responses:
-        '200':
-          description: Vault unlocked successfully.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericRes'
-        '400':
-          description: Invalid vault name or malformed JSON.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '401':
-          description: Invalid password.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: Lock/unlock not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault or its config file not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-  /inbox/{name}/lock:
-    post:
-      operationId: lockVault
-      summary: Immediately lock a vault
-      description: Removes the vault's in-memory unlock entry, if any.
-      security: []
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Vault locked successfully.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericRes'
-        '400':
-          description: Invalid vault name.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: Lock/unlock not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault not found, or the vault was not unlocked (`Vault not unlocked`).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-  /inbox/{name}/list:
-    get:
-      operationId: listFiles
-      summary: List files in an unlocked vault (with metadata)
-      description: >
-        Recursively retrieves encrypted payload paths (excluding `.meta.age` sidecars) and decrypts
-        each sidecar to include `filename` and `origin`. Reports the encrypted file `size` in bytes.
-        Payloads whose sidecar is missing or cannot be decrypted are silently skipped.
-        Requires the vault to be unlocked.
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: JSON array of file items with metadata summary and ciphertext size.
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/ListedFile'
-        '400':
-          description: Invalid vault name.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '401':
-          description: Vault is locked or the unlock window expired.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: List not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault or its config file not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-  /inbox/{name}/download/{path}:
-    get:
-      operationId: downloadFile
-      summary: Download and decrypt a file
-      description: >
-        Streams the requested encrypted file back to the client decrypted. Accepts only paths ending
-        in `.age` (and not `.meta.age`). Supports a single HTTP Range request; the range is resolved
-        against the plaintext size recorded in the sidecar. Always advertises `Accept-Ranges: bytes`.
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: path
-          required: true
-          schema:
-            type: string
-          description: Relative path of the encrypted file inside the vault (must end in `.age`).
-        - in: header
-          name: Range
-          required: false
-          schema:
-            type: string
-          description: 'Single byte range, for example `bytes=0-1023`, `bytes=1024-` or `bytes=-500`. Multi-range requests are not supported.'
-      responses:
-        '200':
-          description: The full decrypted binary file.
-          headers:
-            Accept-Ranges:
-              schema:
-                type: string
-              description: 'Always `bytes`.'
-            Content-Disposition:
-              schema:
-                type: string
-              description: 'Attachment disposition with the resolved filename (e.g. `attachment; filename="report.pdf"`).'
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
-        '206':
-          description: Partial decrypted content for the requested byte range.
-          headers:
-            Content-Range:
-              schema:
-                type: string
-              description: 'Byte range and plaintext total size (e.g. `bytes 0-1023/34912`).'
-            Content-Length:
-              schema:
-                type: string
-              description: 'Number of bytes in this partial response.'
-            Accept-Ranges:
-              schema:
-                type: string
-            Content-Disposition:
-              schema:
-                type: string
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
-        '400':
-          description: Invalid path, or a path that is not an encrypted `.age` payload.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '401':
-          description: Vault is locked or the unlock window expired.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: Download not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: File not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-        '416':
-          $ref: '#/components/responses/RangeNotSatisfiable'
-  /inbox/{name}/metadata/{path}:
-    get:
-      operationId: downloadMetadata
-      summary: Get decrypted metadata for a file
-      description: >
-        Returns decrypted metadata from the `.meta.age` sidecar associated with an encrypted file
-        path. The response `filesize` is the encrypted file size on disk, which overwrites the
-        plaintext size recorded in the sidecar.
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: path
-          required: true
-          schema:
-            type: string
-          description: Relative path of the encrypted file inside the vault (must end in `.age` and not `.meta.age`).
-      responses:
-        '200':
-          description: Decrypted metadata as JSON, including the ciphertext `filesize`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FileMetadata'
-        '400':
-          description: Invalid path, or a path that is not an encrypted `.age` payload.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '401':
-          description: Vault is locked or the unlock window expired.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: Metadata access not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Metadata sidecar not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-  /inbox/{name}/delete/{path}:
-    delete:
-      operationId: deleteFile
-      summary: Delete an encrypted file (requires unlock)
-      description: >
-        Deletes the specified file and its associated `.meta.age` sidecar (if present). Requires a
-        session entry for the vault; presence is checked, not expiry. No `.age` suffix validation is
-        performed, but the resolved path must stay inside the vault directory.
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-          description: The name of the vault.
-        - in: path
-          name: path
-          required: true
-          schema:
-            type: string
-          description: Relative path of the file inside the vault.
-      responses:
-        '200':
-          description: File (and metadata sidecar if present) deleted. Empty body.
-        '400':
-          description: Invalid name or path.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: Vault is locked, or delete not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault or file not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-  /inbox/{name}/raw/list:
-    get:
-      operationId: listFilesRaw
-      summary: List files in a vault (no unlock required)
-      description: >
-        Recursively retrieves encrypted payload paths and their ciphertext sizes on disk. Does NOT
-        decrypt metadata and returns only `path` and `size`. Payloads without a `.meta.age` sidecar
-        are skipped. Works regardless of whether the vault is locked or unlocked. Unauthenticated.
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: JSON array of raw file items with path and ciphertext size.
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/RawListedFile'
-        '400':
-          description: Invalid vault name.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: List not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault or its config file not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-  /inbox/{name}/raw/download/{path}:
-    get:
-      operationId: downloadFileRaw
-      summary: Download an encrypted file without decryption
-      description: >
-        Streams the encrypted `.age` file as-is. Works regardless of vault lock state and supports
-        HTTP Range requests by seeking on disk. Unauthenticated: anyone who can reach the server can
-        read ciphertext.
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: path
-          required: true
-          schema:
-            type: string
-          description: Relative path of the encrypted file inside the vault (must end in `.age` and not `.meta.age`).
-        - in: header
-          name: Range
-          required: false
-          schema:
-            type: string
-          description: 'Single byte range, for example `bytes=0-1023`, `bytes=1024-` or `bytes=-500`.'
-      responses:
-        '200':
-          description: The encrypted binary file as-is.
-          headers:
-            Content-Length:
-              schema:
-                type: string
-              description: 'Total size of the encrypted file in bytes.'
-            Accept-Ranges:
-              schema:
-                type: string
-              description: 'Always `bytes`.'
-            Content-Disposition:
-              schema:
-                type: string
-              description: 'Attachment disposition with the `.age` filename (e.g. `attachment; filename="drop-9f2c....age"`).'
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
-        '206':
-          description: Partial encrypted content for the requested byte range.
-          headers:
-            Content-Range:
-              schema:
-                type: string
-              description: 'Byte range and ciphertext total size (e.g. `bytes 0-1023/35120`).'
-            Content-Length:
-              schema:
-                type: string
-              description: 'Number of bytes in this partial response.'
-            Accept-Ranges:
-              schema:
-                type: string
-            Content-Disposition:
-              schema:
-                type: string
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
-        '400':
-          description: Invalid path, or a path that is not an encrypted `.age` payload.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: Download not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault or file not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-        '416':
-          $ref: '#/components/responses/RangeNotSatisfiable'
-  /inbox/{name}/raw/delete/{path}:
-    delete:
-      operationId: deleteFileRaw
-      summary: Delete an encrypted file without requiring unlock
-      description: >
-        Deletes the specified file and its associated `.meta.age` sidecar (if present). Works
-        regardless of vault lock state. Unauthenticated.
-      parameters:
-        - in: path
-          name: name
-          required: true
-          schema:
-            type: string
-          description: The name of the vault.
-        - in: path
-          name: path
-          required: true
-          schema:
-            type: string
-          description: Relative path of the file inside the vault.
-      responses:
-        '200':
-          description: File (and metadata sidecar if present) deleted. Empty body.
-        '400':
-          description: Invalid name or path.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '403':
-          description: Delete not permitted by vault configuration.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '404':
-          description: Vault or file not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorRes'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
+          minimum: 0
+          description: Ciphertext bytes on disk (legacy ambiguous name).
+    RawListedFileV2:
+      type: object
+      additionalProperties: false
+      required: [path, ciphertext_size]
+      properties:
+        path:
+          type: string
+        ciphertext_size:
+          type: integer
+          minimum: 0
+    FileMetadataV1:
+      type: object
+      description: Decrypted sidecar; legacy endpoint overwrites `filesize` with ciphertext bytes on disk. Extra flattened string/JSON fields from `extended` may appear.
+      properties:
+        filename:
+          type: [string, 'null']
+        origin:
+          type: [string, 'null']
+        filesize:
+          type: [integer, 'null']
+          minimum: 0
+          description: Ciphertext size in GET /metadata responses (plaintext size in the encrypted sidecar itself).
+      additionalProperties: true
+    FileMetadataV2:
+      type: object
+      description: Decrypted sidecar with explicit sizes. Extra flattened fields from encrypted `extended` metadata may appear.
+      required: [filename, origin, plaintext_size, ciphertext_size]
+      properties:
+        filename:
+          type: [string, 'null']
+        origin:
+          type: [string, 'null']
+        plaintext_size:
+          type: [integer, 'null']
+          minimum: 0
+          description: Optional plaintext byte count recorded at upload time in the sidecar.
+        ciphertext_size:
+          type: integer
+          minimum: 0
+          description: Payload ciphertext size on disk.
+      additionalProperties: true

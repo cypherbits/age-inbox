@@ -1,0 +1,261 @@
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Serialize;
+use std::time::Instant;
+use zeroize::Zeroizing;
+
+use age_inbox::config::VaultPermissions;
+use age_inbox::paths::{is_valid_name, resolve_vault_dir};
+use age_inbox::vault::{create_vault as core_create_vault, unlock_vault as core_unlock_vault};
+
+use super::error::{ApiError, V1Error};
+use super::state::{AppState, UnlockedVault};
+use super::types::{
+    CreateInboxPermissionsReq, CreateInboxReq, CreateInboxRes, GenericRes, SessionResV2, UnlockReq,
+};
+use super::util::{load_vault, map_json_rejection, run_blocking};
+
+#[derive(Serialize)]
+pub struct VaultConfigRes {
+    pub permissions: VaultPermissions,
+}
+
+fn build_permissions(custom: Option<&CreateInboxPermissionsReq>) -> VaultPermissions {
+    let mut permissions = VaultPermissions::default();
+    if let Some(custom) = custom {
+        if let Some(value) = custom.allow_subfolders {
+            permissions.allow_subfolders = value;
+        }
+        if let Some(value) = custom.allow_upload {
+            permissions.allow_upload = value;
+        }
+        if let Some(value) = custom.allow_download {
+            permissions.allow_download = value;
+        }
+        if let Some(value) = custom.allow_list {
+            permissions.allow_list = value;
+        }
+        if let Some(value) = custom.allow_delete {
+            permissions.allow_delete = value;
+        }
+        if let Some(value) = custom.allow_metadata {
+            permissions.allow_metadata = value;
+        }
+        if let Some(value) = custom.allow_lock_unlock {
+            permissions.allow_lock_unlock = value;
+        }
+    }
+    permissions
+}
+
+async fn create_service(
+    state: &AppState,
+    payload: CreateInboxReq,
+) -> Result<CreateInboxRes, ApiError> {
+    if !is_valid_name(&payload.name) {
+        return Err(ApiError::invalid_name());
+    }
+    let permissions = build_permissions(payload.permissions.as_ref());
+    let name = payload.name;
+    let password = Zeroizing::new(payload.password);
+    let kdf_permit = state.acquire_kdf_slot().await;
+    let stripe = state.stripe(&name).lock().await;
+    let vaults_dir = state.vaults_dir.clone();
+    let name_for_task = name.clone();
+    let result = run_blocking(move || {
+        let _kdf_permit = kdf_permit;
+        core_create_vault(&vaults_dir, &name_for_task, &password, permissions)
+            .map_err(ApiError::from)
+    })
+    .await;
+    drop(stripe);
+    let created = result?;
+    Ok(CreateInboxRes {
+        success: true,
+        public_key: created.public_key,
+    })
+}
+
+pub async fn create_v1(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateInboxReq>,
+) -> Result<Json<CreateInboxRes>, V1Error> {
+    create_service(&state, payload)
+        .await
+        .map(Json)
+        .map_err(V1Error)
+}
+
+pub async fn create_v2(
+    State(state): State<AppState>,
+    payload: Result<Json<CreateInboxReq>, JsonRejection>,
+) -> Response {
+    let Json(payload) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return map_json_rejection(rejection).into_response(),
+    };
+    match create_service(&state, payload).await {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn config_service(state: &AppState, name: &str) -> Result<VaultConfigRes, ApiError> {
+    let handle = load_vault(state, name).await?;
+    Ok(VaultConfigRes {
+        permissions: handle.config.permissions,
+    })
+}
+
+pub async fn config_v1(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<VaultConfigRes>, V1Error> {
+    config_service(&state, &name)
+        .await
+        .map(Json)
+        .map_err(V1Error)
+}
+
+pub async fn config_v2(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<VaultConfigRes>, ApiError> {
+    config_service(&state, &name).await.map(Json)
+}
+
+async fn unlock_service(state: &AppState, name: &str, password: String) -> Result<(), ApiError> {
+    if !is_valid_name(name) {
+        return Err(ApiError::invalid_name());
+    }
+    let kdf_permit = state.acquire_kdf_slot().await;
+    let stripe = state.stripe(name).lock().await;
+    let vaults_dir = state.vaults_dir.clone();
+    let name_for_task = name.to_string();
+    let password = Zeroizing::new(password);
+    let result = run_blocking(move || {
+        let _kdf_permit = kdf_permit;
+        let dir = resolve_vault_dir(&vaults_dir, &name_for_task).map_err(ApiError::from)?;
+        let config = age_inbox::config::read_vault_config_file(&dir).map_err(ApiError::from)?;
+        if !config.permissions.allow_lock_unlock {
+            return Err(ApiError::permission_denied());
+        }
+        core_unlock_vault(&vaults_dir, &name_for_task, &password).map_err(ApiError::from)
+    })
+    .await;
+    let identity = match result {
+        Ok(identity) => identity,
+        Err(error) => {
+            drop(stripe);
+            return Err(error);
+        }
+    };
+    state.unlocked_vaults.write().await.insert(
+        name.to_string(),
+        UnlockedVault {
+            identity,
+            expires_at: Instant::now() + state.unlock_duration(),
+        },
+    );
+    drop(stripe);
+    Ok(())
+}
+
+async fn lock_service(state: &AppState, name: &str) -> Result<(), ApiError> {
+    if !is_valid_name(name) {
+        return Err(ApiError::invalid_name());
+    }
+    let stripe = state.stripe(name).lock().await;
+    let vaults_dir = state.vaults_dir.clone();
+    let name_for_task = name.to_string();
+    let result = run_blocking(move || {
+        let dir = resolve_vault_dir(&vaults_dir, &name_for_task).map_err(ApiError::from)?;
+        let config = age_inbox::config::read_vault_config_file(&dir).map_err(ApiError::from)?;
+        if !config.permissions.allow_lock_unlock {
+            return Err(ApiError::permission_denied());
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = result {
+        drop(stripe);
+        return Err(error);
+    }
+    let removed = state.unlocked_vaults.write().await.remove(name).is_some();
+    drop(stripe);
+    if removed {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "vault_not_unlocked",
+            "Vault not unlocked",
+        ))
+    }
+}
+
+pub async fn unlock_v1(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(payload): Json<UnlockReq>,
+) -> Result<Json<GenericRes>, V1Error> {
+    unlock_service(&state, &name, payload.password)
+        .await
+        .map_err(V1Error)?;
+    Ok(Json(GenericRes {
+        message: format!("Vault {name} unlocked for 1 hour"),
+    }))
+}
+
+pub async fn unlock_v2(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    payload: Result<Json<UnlockReq>, JsonRejection>,
+) -> Response {
+    let Json(payload) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return map_json_rejection(rejection).into_response(),
+    };
+    match unlock_service(&state, &name, payload.password).await {
+        Ok(()) => {
+            let seconds = state.unlock_duration().as_secs();
+            let message = if seconds == 3600 {
+                format!("Vault {name} unlocked for 1 hour")
+            } else {
+                format!("Vault {name} unlocked for {seconds} seconds")
+            };
+            (
+                StatusCode::OK,
+                Json(SessionResV2 {
+                    message,
+                    expires_in_seconds: seconds,
+                }),
+            )
+                .into_response()
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
+pub async fn lock_v1(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<GenericRes>, V1Error> {
+    lock_service(&state, &name).await.map_err(V1Error)?;
+    Ok(Json(GenericRes {
+        message: format!("Vault {name} locked"),
+    }))
+}
+
+pub async fn lock_v2(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<GenericRes>, ApiError> {
+    lock_service(&state, &name).await?;
+    Ok(Json(GenericRes {
+        message: format!("Vault {name} locked"),
+    }))
+}

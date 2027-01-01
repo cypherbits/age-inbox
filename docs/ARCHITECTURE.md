@@ -1,354 +1,182 @@
 # Architecture
 
-This document explains how the Age Inbox Service is put together: the two-crate workspace, the
-responsibilities on each side of the boundary, how state is owned, and what a request actually does.
+> Related: [`SPECIFICATION.md`](SPECIFICATION.md) · [`PROTOCOL.md`](PROTOCOL.md) ·
+> [`API.md`](API.md) · [`openapi.yaml`](openapi.yaml) ·
+> [`crates/age-inbox/API.md`](../crates/age-inbox/API.md)
 
-- Audience: contributors and integrators.
-- Related: [`PROTOCOL.md`](PROTOCOL.md) (wire protocol and flows), [`API.md`](API.md) (endpoint
-  reference), [`CRYPTO_MODEL.md`](CRYPTO_MODEL.md) (cryptography),
-  [`../crates/age-inbox-core/API.md`](../crates/age-inbox-core/API.md) (core library API).
-
-## 1. Scope
-
-The system stores encrypted files for named vaults and exposes them over HTTP. It does **not**
-implement its own cryptography: files are `age` ciphertext, and the vault key is derived with
-Argon2id. The architecture is deliberately split so that the cryptographic and storage behaviour is
-usable without HTTP, and the HTTP layer is a thin, well-defined wrapper.
-
-## 2. Workspace layout
+## Workspace
 
 ```
 .
-├── Cargo.toml                     # workspace root: [package] age-inbox-server + [workspace] members
-├── src/                           # REST server crate (package age-inbox-server)
-│   ├── main.rs                    # binary: CLI parsing, runtime, TLS/plain HTTP, AppState
-│   ├── lib.rs                     # re-exports core modules as crate::crypto / crate::inbox_core
-│   └── api/                       # one module per endpoint + shared helpers
+├── Cargo.toml                         # workspace; shared dependency versions and release profile
 ├── crates/
-│   └── age-inbox-core/            # library crate (package age-inbox-core)
-│       ├── src/crypto.rs          # deterministic key derivation
-│       ├── src/inbox_core.rs      # vault lifecycle, streaming I/O, metadata, errors
-│       ├── benches/               # criterion benchmarks
-│       └── API.md                 # public API reference
-├── tests/                         # integration tests against the router / real binary
-│   └── e2e/                       # binary-booting end-to-end helpers and flows
-└── docs/                          # this documentation set
+│   ├── age-inbox/                     # package age-inbox (lib age_inbox)
+│   │   ├── src/crypto.rs              # explicit Argon2id + X25519 derivation
+│   │   ├── src/content.rs             # streaming age encrypt/decrypt + seekable ranges
+│   │   ├── src/config.rs              # strict vault configuration
+│   │   ├── src/metadata.rs            # encrypted JSON metadata, size limits
+│   │   ├── src/paths.rs               # portable names, vault resolution, symlink checks
+│   │   ├── src/storage.rs             # listing, sidecar resolution, safe deletion
+│   │   ├── src/vault.rs               # exclusive create, password verification, staging upload
+│   │   ├── tests/                     # unit/integration tests + legacy fixtures
+│   │   └── API.md
+│   └── age-inbox-server/              # package age-inbox-server (lib age_inbox_server + binary)
+│       ├── src/api/                   # handlers, state, errors, multipart, range/header helpers
+│       ├── src/main.rs                # CLI, runtime, TLS, background expiry reaper
+│       └── tests/                     # legacy v1, v2, concurrency, OpenAPI and binary e2e tests
+├── docs/                              # specification and HTTP contract
+└── scripts/validate_openapi.py        # structural + path parity validation used in CI
 ```
 
-| Crate | Kind | Depends on | Must not depend on |
-|-------|------|-----------|--------------------|
-| `age-inbox-server` (`age_inbox`) | library + binary | `age-inbox-core`, Axum, Tokio, tower-http, axum-server, clap | — |
-| `age-inbox-core` | library | `age`, `argon2`, `zeroize`, `tokio` (fs/io-util), `tokio-util` | `axum`, `tower-http`, `clap`, HTTP types |
+The library is synchronous (`std::io`) and has no HTTP, Tokio, `axum`, or `clap` dependency.
+The server depends on the library and adapts it to Axum/Tokio.
 
-The dependency edge is strictly one-way:
-
-```mermaid
-graph TD
-    subgraph Server["age-inbox-server"]
-        Main["main.rs<br/>CLI, TLS, runtime"]
-        Router["api/mod.rs<br/>router, CORS, body limit"]
-        Handlers["api/*.rs<br/>handlers"]
-        Main --> Router --> Handlers
-    end
-    subgraph Core["age-inbox-core"]
-        Crypto["crypto.rs<br/>derive_keys"]
-        Inbox["inbox_core.rs<br/>vaults, streaming, metadata"]
-    end
-    Handlers --> Inbox
-    Handlers --> Crypto
-    Inbox --> Crypto
-```
-
-`src/lib.rs` is the seam:
-
-```rust
-pub mod api;
-pub use age_inbox_core::crypto;
-pub use age_inbox_core::inbox_core;
-```
-
-Handlers therefore call `crate::inbox_core::...` with no additional abstraction layer; the core is
-the implementation, not a plugin.
-
-## 3. The core crate (`age-inbox-core`)
-
-The core owns every decision that touches key material, ciphertext or the vault directory. It has no
-knowledge of HTTP, routing or permissions *policy* — it exposes permission **flags** as data and
-lets the caller enforce them.
-
-### 3.1 `crypto` — deterministic key derivation
-
-```rust
-pub struct Keys { pub identity: age::x25519::Identity, pub recipient: age::x25519::Recipient }
-pub fn derive_keys(password: &str, vault_name: &str) -> anyhow::Result<Keys>
-```
-
-Steps:
-
-1. Build a 16-byte salt from `vault_name`:
-   - the first up-to-16 bytes of the name are copied in;
-   - remaining bytes are filled with `i ^ 0xAA` (domain separation so short names still yield a
-     stable, well-defined 16-byte salt).
-2. `argon2::Argon2::default().hash_password_into(password, salt, &mut key_bytes)` → 32 bytes
-   (Argon2id).
-3. Bech32-encode with HRP `AGE-SECRET-KEY-` and uppercase it.
-4. Parse as `age::x25519::Identity`, then derive the `Recipient` via `identity.to_public()`.
-5. Zeroize the raw derived bytes; secret strings are wrapped in `Zeroizing`.
-
-Consequences worth remembering:
-
-- Derivation is deterministic — `(password, vault_name)` always yields the same keypair.
-- The vault **name is not just a label**: it is key-derivation context. Renaming a vault directory
-  breaks decryption of everything inside it.
-- Only the first 16 bytes of the name influence the salt, so two names sharing a 16-byte prefix
-  derive identical keys for the same password.
-
-### 3.2 `inbox_core` — vaults, streaming and metadata
-
-| Group | Items |
-|-------|-------|
-| Types | `VaultPermissions`, `VaultConfig`, `CreateVaultResult`, `UnlockedVault`, `FileMetadata`, `InboxCoreError` |
-| Validation | `is_valid_name`, `is_valid_subpath` |
-| Path helpers | `metadata_sidecar_for`, `generate_drop_filename` |
-| Config I/O | `read_vault_config_file`, `write_vault_config_file` |
-| Lifecycle | `create_vault`, `unlock_vault`, `lock_vault`, `get_unlocked_identity` |
-| Streaming crypto | `encrypt_reader_to_age_file`, `decrypt_age_file_to_writer`, `decrypt_age_file_range_to_writer` |
-| Metadata crypto | `encrypt_metadata_file`, `decrypt_metadata_file` |
-
-Design notes:
-
-- **Unlock state is caller-owned.** `unlock_vault`, `lock_vault` and `get_unlocked_identity` take a
-  `&mut HashMap<String, UnlockedVault>`. The core never creates locks or global state, so embedding
-  applications can decide their own concurrency strategy.
-- **Expiry is lazy.** `UnlockedVault` carries `expires_at: std::time::Instant`; nothing evicts it in
-  the background. `get_unlocked_identity` removes an expired entry and returns
-  `VaultUnlockExpired` when it is next consulted.
-- **Streaming is fixed-memory.** `encrypt_reader_to_age_file` reads into a 128 KiB buffer and feeds
-  an `age::Encryptor`; `decrypt_age_file_range_to_writer` drains `start` bytes into `io::sink()` and
-  then copies `end - start + 1` bytes, so memory is `O(chunk)` rather than `O(file)`.
-- **Passphrase mode is rejected.** `decrypt_age_file_to_writer` and the range variant return
-  `Crypto("passphrase encryption not supported")` when the `age` header is scrypt, because vaults
-  only ever produce X25519 recipients.
-- **Lenient config parsing.** `read_vault_config_file` scans line prefixes (`public-key: `,
-  `permissions: `). A missing/unparseable `permissions` line falls back to
-  `VaultPermissions::default()`. Only an empty `public-key` produces `InvalidConfig`. Do not treat
-  this parser as an airtight security boundary — the server maps it to its own errors.
-
-### 3.3 Error model
-
-`InboxCoreError` is a flat enum implemented with `Display` + `std::error::Error`:
-
-| Variant | Raised by | Meaning |
-|---------|-----------|---------|
-| `InvalidName` | create/unlock/lock | Name is empty or contains `/`, `\` or `..` |
-| `InvalidSubpath` | validation | Reserved (path checks live in the server's `validation`) |
-| `VaultExists` | `create_vault` | Vault directory already present |
-| `VaultNotFound` | unlock/lock | Vault directory absent |
-| `VaultConfigMissing` | config I/O | `.inbox-age.config` unreadable |
-| `InvalidConfig` | config I/O | `public-key` missing |
-| `InvalidPassword` | `unlock_vault` | Derived recipient ≠ stored public key |
-| `VaultLocked` | `get_unlocked_identity` | No session entry |
-| `VaultUnlockExpired` | `get_unlocked_identity` | Session entry past `expires_at` |
-| `Io(String)` | file operations | Filesystem failure |
-| `Crypto(String)` | `age` / Argon2 | Crypto failure, or lock/unlock disabled |
-| `Serialize(String)` | metadata | JSON (de)serialization failure |
-
-Each handler owns a `map_core_error` function that translates these variants into HTTP responses;
-there is no central mapping table, so status codes are per-endpoint (see
-[`API.md`](API.md#error-model)).
-
-## 4. The server crate (`age-inbox-server`)
-
-### 4.1 Binary and CLI
-
-`src/main.rs` parses flags with `clap`, initializes `tracing_subscriber`, creates the vaults
-directory, builds `AppState`, then serves either plain HTTP (`axum::serve`) or TLS
-(`axum_server::bind_rustls`). With `--https`, a self-signed certificate for `localhost`/`127.0.0.1`
-is generated via `rcgen` on first run and reused afterwards.
-
-### 4.2 Module map (`src/api/`)
+## Library boundaries
 
 | Module | Responsibility |
-|--------|----------------|
-| `mod.rs` | `router(state)`, CORS layer from env, `DefaultBodyLimit`, route table |
-| `types.rs` | `AppState`, request/response DTOs, `ApiError`, `make_error`, `permission_denied` |
-| `config.rs` | `read_vault_config` wrapper + core→HTTP error mapping for config reads |
-| `validation.rs` | `is_valid_name`, `is_valid_subpath` (server-side copies) |
-| `http_range.rs` | `parse_single_range`, `unsatisfied_content_range` |
-| `create_inbox.rs` | `POST /inbox` |
-| `vault_config.rs` | `GET /inbox/{name}/config` |
-| `upload.rs` | `POST /inbox/{name}/upload[/{path}]` — multipart streaming, atomic rename |
-| `unlock.rs` | `POST /inbox/{name}/unlock` |
-| `lock.rs` | `POST /inbox/{name}/lock` |
-| `list_files.rs` | `GET /inbox/{name}/list`, plus the shared `walk_dir` helper |
-| `list_files_raw.rs` | `GET /inbox/{name}/raw/list` |
-| `download.rs` | `GET /inbox/{name}/download/{path}` — decrypted, Range-aware |
-| `download_raw.rs` | `GET /inbox/{name}/raw/download/{path}` — ciphertext, seekable Range |
-| `metadata.rs` | `GET /inbox/{name}/metadata/{path}` |
-| `delete.rs` | `DELETE /inbox/{name}/delete/{path}` — requires unlocked |
-| `delete_raw.rs` | `DELETE /inbox/{name}/raw/delete/{path}` — works locked |
+|---|---|
+| `crypto` | `derive_keys`, `vault_name_salt`; explicit parameters and compatibility. |
+| `content` | Streaming `encrypt_reader_to_writer` / `decrypt_age_file_to_writer`, `DecryptedFile<R: Read + Seek>` and `MAX_METADATA_BYTES`. |
+| `config` | `VaultPermissions`, `VaultConfig`, strict `parse_vault_config` / `read_vault_config_file`. |
+| `metadata` | `FileMetadata`, validation, size-limited encrypted sidecar read/write. |
+| `paths` | portable name/subpath validators, sidecar naming, canonical containment, safe subdir creation. |
+| `storage` | `list_payloads`, `resolve_payload`, `resolve_sidecar`, `delete_payload`. |
+| `vault` | `create_vault`, `unlock_vault` (stateless password verification returning identity), `UploadStaging`, `publish_upload`, filename generation. |
+| `error` | `InboxError` variants for configuration, validation, I/O, crypto, ranges and limits. |
 
-### 4.3 `AppState`
+Storage/JSON modules are behind the default `storage-json` feature. With `default-features = false`
+only identity derivation and content streaming are compiled.
+
+### Library guarantees
+
+- **Exclusive vault creation:** `create_vault` derives the key first and uses `create_dir`
+  (not a check-then-create) so concurrent creators have one winner; config is written via an
+  exclusive temporary file and rename. Failure before publish removes the empty vault directory.
+- **Vault verification:** `unlock_vault` resolves a real non-symlink vault directory, strictly
+  parses config, derives the identity and compares the public recipient. It stores no session.
+- **Staged uploads:** `UploadStaging::create` reserves two unique `.tmp` files. `write_payload`
+  finalizes and syncs encrypted payload; `finish(metadata)` validates/encrypts/syncs metadata, then
+  publishes sidecar first and payload second using `hard_link` + removal so existing destinations
+  are never overwritten. Failure removes the operation's published sidecar; `Drop` removes
+  temporary files.
+- **Canonical paths:** existing targets and sidecars are canonicalized and checked against the
+  canonical vault root; symlinks are rejected.
+- **Strict config:** absent permissions return `MissingPermissions`; malformed or partial
+  permissions return `InvalidConfig`. Nothing is defaulted or rewritten on read.
+- **Limits and ranges:** metadata read/write enforces 256 KiB. Range start/end and plaintext bounds
+  are checked; a premature EOF is an error. Full decryption authenticates all chunks.
+
+## Server boundaries
+
+### Shared state
 
 ```rust
-#[derive(Clone)]
 pub struct AppState {
     pub unlocked_vaults: Arc<RwLock<HashMap<String, UnlockedVault>>>,
     pub vaults_dir: PathBuf,
+    // per-vault striped async mutexes, KDF/stream semaphores, unlock duration
 }
 ```
 
-`Arc<RwLock<...>>` (Tokio's async `RwLock`) is the single piece of shared mutable state. It is
-cloned into every handler by `axum`'s `State` extractor. Each handler decides whether it needs a
-read or a write guard, and holds it for the minimum scope.
+`AppState::new` creates defaults: 64 stripes, KDF concurrency 2, stream concurrency 16, one-hour
+unlock window. `AppState::with_unlock_duration` exists for tests. Only `unlocked_vaults` is mutable
+domain state; identities are keyed by vault name and shared process-wide.
 
-### 4.4 Router
+### Session operations and ordering
 
-`router(state)` assembles the route table shown in [`API.md`](API.md#endpoint-summary), applies
-`DefaultBodyLimit::max(MAX_UPLOAD_SIZE_BYTES)`, attaches the state, and optionally layers CORS.
+- Argon2 derivation runs on `spawn_blocking`, never inside the global map lock, with an async
+  semaphore limiting concurrent KDF work.
+- `unlock` and `lock` both take the per-vault stripe lock. Unlock verifies off-lock, inserts into
+  the map while holding the stripe, then releases. Lock waits on the stripe and removes the entry.
+  Therefore a lock queued after an in-flight unlock leaves the vault locked.
+- Every unlocked operation (`list`, `metadata`, `download`, `delete`) uses
+  `AppState::unlocked_identity`, which evicts expired entries and distinguishes locked from
+  expired. `spawn_expiry_reaper` removes expired entries even without incoming requests.
+- `lock` returns `vault_not_unlocked` when no entry exists. Permission `allow_lock_unlock` is read
+  from config inside the operation before changing state.
 
-```mermaid
-graph LR
-    Req[HTTP request] --> CORS{"CORS env set?"}
-    CORS -->|yes| CorsLayer[CorsLayer]
-    CORS -->|no| Skip[branch]
-    CorsLayer --> Limit[DefaultBodyLimit]
-    Skip --> Limit
-    Limit --> Routes[Axum routes]
-    Routes --> State[with_state AppState]
-```
+### Request lifecycle
 
-Order matters: the CORS layer is applied **outside** the body limit so preflight responses are still
-produced when a body would be rejected.
+1. Validate vault name/path early; load config off the runtime in `spawn_blocking` (every request
+   re-reads config, so policy changes apply immediately and invalid config fails closed).
+2. Apply permission flags. Unlocked endpoints fetch the identity through the shared state.
+3. Run filesystem/crypto work in blocking tasks. Uploads and decrypted downloads bridge blocking
+   code and async bodies through bounded `tokio::sync::mpsc` channels (capacity 8 for upload,
+   4 for downloads). Upload parser errors drop the sender, causing the staging task to see an
+   incomplete stream, clean temporary files, and complete before the error response is sent.
+4. Map domain errors centrally to HTTP errors. V2 renders `{"error":{"code","message"}}`; v1
+   preserves the old `{"error":"message"}` envelope and plain-text 416 responses.
 
-### 4.5 Request lifecycle
+### Streaming and range behavior
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant H as Handler (src/api)
-    participant CFG as Vault config (.inbox-age.config)
-    participant S as AppState (Arc RwLock)
-    participant Core as age-inbox-core
+- **Full decrypted download:** decryptor and filename are opened before response headers; a
+  blocking worker streams `DecryptedFile::copy_all` into the bounded channel. Errors after headers
+  terminate the body.
+- **Ranged decrypted download:** the same `DecryptedFile` (opened once) authenticates the final
+  chunk to get plaintext length before resolving the range. `read_exact_range` seeks over ciphertext
+  and decrypts only intersecting chunks; `206` carries exact Content-Length/Content-Range. If the
+  client disconnects, the channel send fails, the blocking task stops and its stream permit is
+  released.
+- **Raw download:** seeks the ciphertext file on disk and uses the same RFC 9110 range decision.
+- **Range decisions** (shared): single `bytes=` range; suffix larger than a non-empty file selects
+  the whole representation; valid-but-unsatisfiable returns 416 with `Content-Range: bytes */N`;
+  zero-length plaintext ignores ranges and returns 200 empty; unknown units, multiple ranges,
+  malformed syntax and any `If-Range` are ignored with a full 200.
+- **Headers:** `Content-Disposition` is RFC 6266 safe: ASCII fallback with quotes/backslashes and
+  controls replaced, plus `filename*=UTF-8''...` when the original differs or is non-ASCII.
 
-    C->>H: HTTP request
-    H->>H: validate name / subpath (validation.rs)
-    H->>CFG: read_vault_config(vault_dir)
-    CFG-->>H: VaultConfig { public_key, permissions }
-    H->>H: enforce permission flag (403 if denied)
-    opt Endpoint needs an unlocked vault
-        H->>S: read/write lock, look up identity, check expires_at
-        S-->>H: Identity or 401 (locked/expired)
-    end
-    H->>Core: streaming crypto / metadata / fs operation
-    Core-->>H: bytes or InboxCoreError
-    H-->>C: 200 (stream/JSON) or mapped error status
-```
+### Upload parsing
 
-Every request re-reads the config file, which is why permission edits are picked up immediately and
-why the file is a hot path (one small read per request).
+- Requires `Content-Type: multipart/form-data`.
+- Exactly one `file` part; repeated file parts, repeated reserved fields, empty field names,
+  duplicate field keys, collisions with `extended` JSON, reserved extended keys, invalid UTF-8 or
+  invalid `extended` JSON are rejected.
+- `filename` (if non-empty) wins over the multipart part filename; whitespace-only falls back.
+- Non-file fields are capped at 64 KiB; serialized metadata at 256 KiB; the request body by
+  `DefaultBodyLimit` (`MAX_UPLOAD_SIZE_BYTES`, 1 GiB default). All overflow paths return 413 and
+  await staging cleanup.
+- `router_with_max_body_size(state, limit)` exposes an explicit limit for embedders and tests.
 
-### 4.6 Notable behaviours
+### Modules (`crates/age-inbox-server/src/api`)
 
-- **Uploads are atomic-ish.** `upload.rs` streams ciphertext into `drop-<hex>.age.tmp`, writes the
-  sidecar to `drop-<hex>.meta.age.tmp`, then renames sidecar first and payload second. A
-  `CleanupGuard` deletes the `.tmp` files if the handler exits before both renames succeed, so a
-  failed request does not leave partial files behind.
-- **`raw/list` requires a sidecar.** Unlike the unlocked list (which skips undecryptable sidecars),
-  `list_files_raw.rs` skips any `.age` file whose `.meta.age` companion is missing.
-- **Range handling differs by endpoint.** `download_raw.rs` seeks the file on disk and streams the
-  slice. `download.rs` cannot seek ciphertext, so it decrypts from the beginning; when the sidecar
-  records a plaintext size it uses `decrypt_age_file_range_to_writer` to skip to the range, and
-  otherwise it decrypts the **whole** file into memory as a fallback.
-- **KDF runs on a blocking thread.** `create_inbox.rs` and `unlock.rs` wrap their core calls in
-  `tokio::task::spawn_blocking` so Argon2 does not stall an async worker.
-- **Delete variants differ only in lock requirements.** Both remove the payload and, if present, the
-  sidecar. `delete.rs` requires an entry in `unlocked_vaults` (it checks presence, not expiry);
-  `delete_raw.rs` does not require unlock at all.
-- **Duplicate validation.** `is_valid_name` / `is_valid_subpath` exist in both the core and
-  `src/api/validation.rs`. The server's copies are authoritative for request handling; the core
-  keeps its own so it stays safe when embedded.
+| Module | Role |
+|---|---|
+| `mod.rs` | CORS env handling, v1 + v2 routers, JSON fallbacks for v2, body limit. |
+| `state.rs` | `AppState`, unlock map, stripe/semaphore helpers, expiry reaper. |
+| `error.rs` | `ApiError`, `V1Error`, `InboxError` mapping, response envelopes. |
+| `types.rs` | Request/response DTOs for both versions. |
+| `vault.rs` | create/config/unlock/lock services and handlers. |
+| `upload.rs` | multipart parser, channel reader, staging orchestration. |
+| `list.rs` | unlocked and raw listing, session error helper. |
+| `metadata.rs` | decrypted metadata v1/v2 DTO mapping. |
+| `download.rs` | decrypted full/range streaming and metadata hiding. |
+| `download_raw.rs` | ciphertext full/range streaming. |
+| `delete.rs` | owner (unlock-aware) and raw deletion. |
+| `http_range.rs` | RFC 9110 single-range decision parser. |
+| `response.rs` | RFC 6266 Content-Disposition, basename/content-type helpers. |
+| `util.rs` | blocking helper, vault loading, query path helper. |
 
-## 5. Data at rest
+## Disk model and failure recovery
 
-```
-<vaults_dir>/
-└── <vault-name>/
-    ├── .inbox-age.config          # inbox-name, public-key, permissions JSON
-    ├── drop-<32 hex>.age          # AGE ciphertext for one uploaded file
-    ├── drop-<32 hex>.meta.age     # AGE ciphertext of the FileMetadata JSON
-    └── <subpath>/
-        ├── drop-<32 hex>.age
-        └── drop-<32 hex>.meta.age
-```
+See [`SPECIFICATION.md` §4](SPECIFICATION.md#4-on-disk-model). Upload publication is sidecar-first
+then payload; a crash between steps can leave a sidecar-only orphan, which is not listed. Failed
+in-process uploads roll back the sidecar they created and remove temporary files. The system does
+not coordinate multiple server processes sharing one vault directory.
 
-- No private key material is ever written to disk.
-- `metadata_sidecar_for("x.age")` → `"x.meta.age"`. Files already ending in `.meta.age` have no
-  sidecar.
-- Directory walking (`walk_dir` in `list_files.rs`) ignores any entry whose name starts with `.`,
-  which excludes `.inbox-age.config` and hides dotfiles.
-- `write_vault_config_file` writes `inbox-name`, but `read_vault_config_file` never reads it — the
-  field is informational only.
+## Testing layers
 
-### Metadata semantics
-
-`FileMetadata` is `{ filename, origin, filesize, ...extended }` where `extended` is flattened into
-the JSON object. Be aware that `filesize` does **not** mean the same thing everywhere: the sidecar
-records the **plaintext** byte count, while `GET /inbox/{name}/metadata/{path}` and the `size` field
-of the listing endpoints report the **ciphertext** size on disk. Range responses use the sidecar
-(plaintext) value because byte ranges apply to decrypted content. The full table lives in
-[`PROTOCOL.md` §9](PROTOCOL.md#9-size-and-range-semantics); the split is a known inconsistency,
-tracked in [§8](#8-known-gaps).
-
-## 6. Concurrency, streaming and memory
-
-- **Shared state:** only `unlocked_vaults`. Handlers take a short `read`/`write` guard; no lock is
-  held across an `await` that performs disk I/O.
-- **Reads vs writes:** `download.rs` and `metadata.rs` take a write guard because they evict expired
-  entries; `list_files.rs` and `delete.rs` take a read guard.
-- **Request limits:** `DefaultBodyLimit::max(MAX_UPLOAD_SIZE_BYTES)` caps upload bodies. On top of
-  that, non-file multipart fields are capped at 64 KiB (`413` on overflow).
-- **Memory profile:** uploads and full downloads are streamed end to end. Uploads pipe multipart
-  chunks straight into the `age` encryptor as they arrive; full downloads wrap the decryptor in a
-  `ReaderStream`. The core's reader-based `encrypt_reader_to_age_file` uses a 128 KiB buffer, and
-  `decrypt_age_file_range_to_writer` streams decrypted chunks after skipping the offset. The
-  exceptions are metadata (small, fully buffered) and the `download.rs` no-sidecar range fallback,
-  which buffers the whole decrypted payload.
-
-## 7. Extension points
-
-- **New endpoints:** add `src/api/<name>.rs`, register in `mod.rs`, and reuse `config::read_vault_config`,
-  `types::make_error` and the permission helpers.
-- **New permissions:** add a field to `VaultPermissions` in the core (with a default), implement the
-  check in the relevant handler, and expose it in `CreateInboxPermissionsReq` and
-  `CreateInboxPermissions` in `docs/openapi.yaml`.
-- **New crypto parameters:** `crypto::derive_keys` is the single place where Argon2 parameters and
-  salt construction live. Changing them is a breaking change for existing vaults.
-- **Embedding the core:** depend on `age-inbox-core` and own your own session map and runtime; see
-  the core's `API.md`.
-
-## 8. Known gaps
-
-Tracked here so the documentation stays honest rather than aspirational:
-
-- No endpoint returns a vault's `public-key` after creation; capture it from `POST /inbox` if you
-  need it. Uploads do not require it — the server encrypts with the recipient from
-  `.inbox-age.config` — and there is no endpoint that accepts a pre-encrypted payload, so
-  client-side encryption is only possible by writing the `.age` file and its `.meta.age` sidecar
-  into the vault directory directly.
-- `filesize` is inconsistent between sidecar, `/metadata` and `/list` (see above).
-- `is_valid_subpath` accepts empty path segments and does not normalise `.`; it only rejects `..`,
-  leading `/` and `\`.
-- `delete.rs` checks `unlocked_vaults.contains_key` without consulting `expires_at`, so a stale
-  session entry still authorises deletion.
-- The `raw/*` endpoints are unauthenticated by design; setting `allow_delete: true` lets any client
-  that can reach the server delete vault files.
-
-## 9. Related documents
-
-- [`PROTOCOL.md`](PROTOCOL.md) — protocol and use-case flows.
-- [`API.md`](API.md) — endpoint reference.
-- [`CRYPTO_MODEL.md`](CRYPTO_MODEL.md) — cryptography and threat model.
-- [`SPECIFICATION.md`](SPECIFICATION.md) — design goals and non-goals.
-- [`../crates/age-inbox-core/API.md`](../crates/age-inbox-core/API.md) — core library API.
+- **Library:** historical key vectors, a real legacy fixture (70 KB multi-chunk payload, metadata
+  with and without `filesize`), config compatibility/fail-closed cases, exclusive concurrent
+  creation, staging rollback/no-clobber, portable path/symlink rules, range edge cases and
+  instrumented I/O proving a 4 KiB range near the end of a 2 MiB ciphertext touches < 200 KiB.
+- **HTTP v1:** the original integration suite remains as regression coverage.
+- **HTTP v2:** complete owner flow, global unlock across clients, structured errors, multipart
+  validation/limits/cleanup, JSON 413, range matrix, legacy fixture serving, metadata hiding,
+  expiry/background eviction, delete restrictions, concurrent uploads, aborted-download permit
+  release and lock/unlock race ordering.
+- **Binary e2e:** spawns the compiled server, exercises v2 upload/range/metadata, restarts on the
+  same vault directory and verifies persistence, then verifies a legacy fixture is served and
+  deleted safely.
+- **Contract:** `openapi_contract_tests.rs` parses `docs/openapi.yaml`, resolves refs, checks
+  operation IDs/path parameters and route parity; `scripts/validate_openapi.py` validates against
+  the OpenAPI 3.1.1 meta-schema in CI.

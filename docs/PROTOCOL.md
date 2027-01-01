@@ -1,624 +1,164 @@
-# Protocol
+# Protocol and HTTP Behavior
 
-This document specifies how a client talks to the Age Inbox Service and what happens end to end.
-It covers the HTTP contract, the naming/addressing rules, the unlock-session model, and the concrete
-use-case flows.
+> Normative machine contract: [`openapi.yaml`](openapi.yaml). Identifier/storage rules:
+> [`SPECIFICATION.md`](SPECIFICATION.md). Endpoint index: [`API.md`](API.md).
 
-The service does not define a custom wire protocol: it is plain HTTP/1.1 or HTTP/2 over TLS with
-JSON control messages and streamed binary bodies. What is project-specific — and specified here — is
-the **naming and session semantics layered on top of REST**.
+The server exposes plain HTTP/1.1 or HTTP/2 over optional TLS, JSON control messages and streamed
+binary bodies. The project-specific behavior layered on HTTP is described here. Examples use
+`http://localhost:3000`.
 
-- Audience: client authors and operators.
-- Related: [`ARCHITECTURE.md`](ARCHITECTURE.md), [`API.md`](API.md), [`CRYPTO_MODEL.md`](CRYPTO_MODEL.md).
-
-## 1. Conventions
-
-| Aspect | Value |
-|--------|-------|
-| Base URL | `http(s)://<host>:<port>` (default `http://0.0.0.0:3000`) |
-| Control messages | `application/json` |
-| Uploads | `multipart/form-data` |
-| File bodies | `application/octet-stream` |
-| Error bodies | `application/json` → `{ "error": "<message>" }` for handler errors (see [§7](#7-error-model)); extractor rejections and `416` are plain text |
-| Authentication | None at the transport layer; read and delete access is gated by an in-memory unlock session |
-| Idempotency | None; committing operations (upload, delete) are not idempotent |
-
-The examples below use `http://localhost:3000` and `jq` for readability.
-
-## 2. Actors and trust model
-
-```mermaid
-graph LR
-    Up["Uploader<br/>(needs network + allow_upload)"] -->|"POST upload"| API["Age Inbox API"]
-    Owner["Vault owner<br/>(holds password)"] -->|"unlock, list, download"| API
-    Any["Any network client"] -->|"raw/* endpoints"| API
-    API --> Disk[("Encrypted vaults")]
-```
+## 1. Actors and trust
 
 | Actor | Needs | Can do |
-|-------|-------|--------|
-| **Uploader** | Network access to the API with `allow_upload` enabled | Upload files. The server encrypts them with the vault recipient, so the uploader handles no key material and cannot read what it wrote |
-| **Owner** | The password | Everything, after unlocking |
-| **Any network client** | Network access only | List, download ciphertext and (if allowed) delete via `raw/*` endpoints; cannot decrypt |
+|---|---|---|
+| Uploader | Network access, `allow_upload` (and `allow_subfolders` for subfolders) | Upload plaintext; server encrypts. No key material required. |
+| Password holder | Vault password | Trigger the **process-wide** unlock, then use allowed unlocked operations. |
+| Any network client | Network access and permission flags | Raw list/download; raw delete when `allow_delete` is true. |
 
-The password is never sent anywhere except to `POST /inbox/{name}/unlock`, where it is used to
-re-derive the identity and then discarded.
+Server-side encryption means the host processes plaintext before writing ciphertext. It is not
+end-to-end encryption, and the public recipient is not an upload credential. Use TLS on untrusted
+networks and secure the host/filesystem.
 
-**Note on the public key.** Encryption in this service is **server-side**: the client POSTs
-plaintext and the server uses the recipient from `.inbox-age.config`. The public key is therefore
-not an upload credential and is not required by any REST request. `POST /inbox` returns it for
-identification and for writers that encrypt out of band — but there is **no endpoint that accepts
-pre-encrypted payloads**, so an out-of-band writer must place both the `.age` file and its
-`.meta.age` sidecar into the vault storage directly. Because the server sees the plaintext, use TLS
-if you do not trust the network or the host.
+## 2. Versions and paths
 
-## 3. Resources and naming
+- `/inbox...` is the legacy v1 API, preserved for existing clients.
+- `/v2/inbox...` is the contract for new clients. Nested paths use the `path` **query parameter**
+  so paths are representable in OpenAPI; v1 keeps wildcard path capture.
+- Both versions share storages, configs, permissions and the process-wide unlock map.
 
-### 3.1 Vault name
+| Operation | Permission | Unlock | v2 route | v1 route |
+|---|---|---|---|---|
+| Create vault | — | No | `POST /v2/inbox` | `POST /inbox` |
+| Read permissions | — | No | `GET /v2/inbox/{name}/config` | `GET /inbox/{name}/config` |
+| Upload root/subfolder | `allow_upload` (+ `allow_subfolders`) | No | `POST /v2/inbox/{name}/upload[?path=]` | `POST /inbox/{name}/upload[/{path}]` |
+| Unlock / lock | `allow_lock_unlock` | No | `POST /v2/inbox/{name}/unlock`, `/lock` | same under `/inbox` |
+| List with metadata | `allow_list` (+ metadata flag for names) | **Yes** | `GET /v2/inbox/{name}/list` | `/inbox/{name}/list` |
+| Metadata | `allow_metadata` | **Yes** | `GET /v2/inbox/{name}/metadata?path=` | `/inbox/{name}/metadata/{path}` |
+| Download decrypted | `allow_download` | **Yes** | `GET /v2/inbox/{name}/download?path=` | `/inbox/{name}/download/{path}` |
+| Delete payload | `allow_delete` | **Yes** | `DELETE /v2/inbox/{name}/delete?path=` | `/inbox/{name}/delete/{path}` |
+| Raw list | `allow_list` | No | `GET /v2/inbox/{name}/raw/list` | `/inbox/{name}/raw/list` |
+| Raw download | `allow_download` | No | `GET /v2/inbox/{name}/raw/download?path=` | `/inbox/{name}/raw/download/{path}` |
+| Raw delete | `allow_delete` | No | `DELETE /v2/inbox/{name}/raw/delete?path=` | `/inbox/{name}/raw/delete/{path}` |
 
-A vault name is a single path segment. The server and the core both reject names that are empty or
-contain `/`, `\` or `..`. The name determines the vault directory **and** is part of key derivation
-(see [`CRYPTO_MODEL.md`](CRYPTO_MODEL.md#key-derivation-strategy)).
+Vault names are single portable components; relative paths use `/`, reject empty/`.`/`..` segments
+and backslashes, and resolve inside the canonical vault root without symlink escapes. Only `.age`
+payloads (not `.meta.age`) are valid file targets.
 
-### 3.2 Vault directory
+## 3. Global unlock semantics (v1 and v2)
 
-```
-<vaults_dir>/<vault-name>/
-```
+- Unlock derives the identity from `(password, vault name)` and compares the public recipient.
+  It runs Argon2 on a blocking worker with bounded concurrency.
+- **There is no session token.** The server stores one identity per vault name in process memory.
+  All clients share it. Cross-client use is intentional, not an isolation bug to work around.
+- Default window: one hour; repeated unlock refreshes expiry. Lock removes the entry for all
+  clients immediately. Restart clears all entries.
+- Lock/unlock operations for a vault are serialized with the same per-vault lock, so a lock
+  queued behind an in-flight unlock ends locked. Global map locks are held only for map access.
+- Every unlocked endpoint uses the same expiry-aware lookup, including delete. Expired entries are
+  evicted on lookup and periodically by a background reaper (`spawn_expiry_reaper`).
+- Permissions are read from `.inbox-age.config` on every request. Missing/invalid permissions
+  fail with 500, never permissive defaults.
 
-Created by `POST /inbox`. If it already exists, creation fails with `409`.
+Legacy status differences: owner delete on v1 returns `403` for locked/expired (old contract);
+v2 returns `401` with `vault_locked` or `vault_unlock_expired`.
 
-### 3.3 Encrypted payload naming (the `drop-` protocol)
+## 4. Upload flow
 
-When a file is uploaded, **the server ignores the client's filename for storage**. It generates a
-random name:
+1. Validate name/query path and load config; require `allow_upload` and, when a subfolder is
+   supplied, `allow_subfolders` and valid subpath.
+2. Require one multipart `file` part. Non-file fields max 64 KiB, serialized metadata max 256 KiB,
+   body max `MAX_UPLOAD_SIZE_BYTES` (default 1 GiB). Violations return 413 and abort staging.
+3. Stream file chunks through a bounded channel into blocking `UploadStaging::write_payload`;
+   chunks are encrypted incrementally as age ciphertext in a temporary file and synced.
+4. Reserved fields: `filename` (non-empty wins; else multipart part filename), `origin`, and
+   `extended` JSON object. Unknown named fields become extended string entries. Duplicate reserved
+   fields, duplicate unknown fields, collisions between `extended` JSON and named fields, reserved
+   keys (`filename`, `origin`, `filesize`) and invalid JSON/UTF-8 are rejected with 400.
+5. Validate metadata, encrypt/sync sidecar temporary file, publish sidecar, then publish payload
+   without overwriting pre-existing files. Any failure removes this upload's temporary/partially
+   published files. `metadata.filesize` is recorded as the plaintext bytes streamed in step 3.
+6. v2 response: `200 {"path": "sub/drop-<hex>.age", "plaintext_size": N}`. v1 response:
+   `200 {"message": "File <path> uploaded successfully"}`.
 
-```
-drop-<32 lowercase hex chars>.age        e.g. drop-9f2c7a10b4e5d6c8f0a1b2c3d4e5f607.age
-```
+## 5. Download and HTTP Range
 
-The original filename and origin are stored **inside the encrypted metadata sidecar**, never in the
-path. This has two consequences:
+Both decrypted and raw downloads implement single-range RFC 9110 semantics:
 
-1. To download a file you need its storage `path`, which you get from `GET .../list` or
-   `GET .../raw/list` (for a locked vault) — or from the `message` returned by the upload.
-2. The filename a client sees is whatever was recorded in metadata, resolved at read time by
-   `GET .../list`, `GET .../metadata/...` and the `Content-Disposition` header of a download.
+| Situation | Result |
+|---|---|
+| No `Range`, unknown unit, multiple ranges, malformed syntax, or any `If-Range` | `200` full representation |
+| Single valid satisfiable `bytes=a-b`, `a-`, `-n` | `206`, exact `Content-Length`, `Content-Range`, `Accept-Ranges: bytes` |
+| Suffix `-n` larger than a non-empty representation | `206` whole representation `0-(size-1)/size` |
+| Valid range but unsatisfiable (`start >= size`, inverted bounds, `-0`) | `416`, `Content-Range: bytes */size` |
+| Zero-length **plaintext** with any Range | `200` empty (Range ignored) |
 
-### 3.4 Metadata sidecar
+`If-Range` is intentionally ignored with full 200 because no matching strong validator is emitted.
+`Content-Disposition` follows RFC 6266: safe quoted ASCII fallback; UTF-8 `filename*` when needed;
+controls/quotes/backslashes cannot break the header.
 
-Every uploaded payload gets a companion sidecar at the same path with the extension swapped:
+### 5.1 Decrypted download
 
-```
-drop-<hex>.age   ->   drop-<hex>.meta.age
-```
+1. Load config, require `allow_download`, require active unlock, require payload and an existing
+   sidecar. Missing sidecar is v1 500 and v2 404 `metadata_not_found`.
+2. If metadata is allowed, decrypt sidecar for the filename/origin. If `allow_metadata` is false,
+   v2 does not decrypt the sidecar and uses the stored drop filename; v1 preserves legacy behavior.
+3. Open `DecryptedFile<File>` once. If a `bytes=` range needs resolution, call
+   `plaintext_len()`: it seeks to the age ciphertext end, authenticates the **final age chunk** and
+   obtains the plaintext total. Sidecar `filesize` is never used for sizing.
+4. Resolve range. For `206`, seek over ciphertext to the requested plaintext offset and stream
+   exactly `end - start + 1` bytes through a bounded channel from a blocking worker. For full
+   `200`, stream sequential decryption. Errors before headers return an error response; errors
+   after headers end the response body with an error.
+5. A range authenticates the final chunk and the chunks it reads, not omitted chunks.
 
-The mapping is well defined only for files ending in `.age` and not `.meta.age`. Requests that
-point at a sidecar where a payload is expected are rejected with `400`.
+This replaces the old fallback that buffered a full range/whole file in memory; a finite Range on
+a large file now uses bounded buffers. Raw download seeks the ciphertext file directly and uses the
+same range decision/header rules.
 
-The sidecar is `age`-encrypted JSON:
+## 6. Errors
 
-```json
-{
-  "filename": "report.pdf",
-  "origin": "web-form",
-  "filesize": 34912,
-  "tag": "monthly",
-  "uploader": "alice"
-}
-```
+Legacy v1 handler errors: `{"error":"message"}`; extractor rejections and 416 may be plain text.
 
-`filename`, `origin` and `filesize` are first-class fields; every other multipart field is flattened
-into the object as a string (`extended` in the DTO).
-
-## 4. Access model
-
-Two independent gates apply to most operations:
-
-1. **Permission flags** from `.inbox-age.config` (public policy, no authentication).
-2. **Unlock session** — presence of a non-expired identity in server memory.
-
-| Endpoint | Permission | Unlock required |
-|----------|-----------|-----------------|
-| `POST /inbox` | — | No |
-| `GET /inbox/{name}/config` | — | No |
-| `POST /inbox/{name}/upload` | `allow_upload` | No |
-| `POST /inbox/{name}/upload/{path}` | `allow_upload` + `allow_subfolders` | No |
-| `POST /inbox/{name}/unlock` | `allow_lock_unlock` | No (this creates the session) |
-| `POST /inbox/{name}/lock` | `allow_lock_unlock` | No (this ends the session) |
-| `GET /inbox/{name}/list` | `allow_list` | **Yes** |
-| `GET /inbox/{name}/metadata/{path}` | `allow_metadata` | **Yes** |
-| `GET /inbox/{name}/download/{path}` | `allow_download` | **Yes** |
-| `DELETE /inbox/{name}/delete/{path}` | `allow_delete` | **Yes** (session entry present) |
-| `GET /inbox/{name}/raw/list` | `allow_list` | No |
-| `GET /inbox/{name}/raw/download/{path}` | `allow_download` | No |
-| `DELETE /inbox/{name}/raw/delete/{path}` | `allow_delete` | No |
-
-All defaults are permissive (`true`) except `allow_subfolders` (`false`). A freshly created vault is
-therefore an **open inbox**: anyone who can reach the API can upload, enumerate, download ciphertext
-and delete. Only decryption needs the password.
-
-## 5. Session protocol
-
-The unlock session is server-side, per vault, and shared by all clients hitting that process.
-
-```mermaid
-stateDiagram-v2
-    [*] --> Locked: vault created / server restart
-    Locked --> Unlocked: POST /unlock (password verified)
-    Unlocked --> Locked: POST /lock
-    Unlocked --> Locked: expires_at reached (1 hour)
-    Locked --> Locked: POST /unlock (wrong password) -> 401
-```
-
-Properties:
-
-- **Lifetime:** 3600 seconds, fixed by the API (the core takes it as a parameter).
-- **Storage:** in memory only, inside `AppState.unlocked_vaults`. A server restart locks everything.
-- **Lazy expiry:** nothing sweeps expired entries. `download` and `metadata` evict an expired entry
-  when they touch it; `list` reports expiry without evicting; `delete` only checks presence, so a
-  stale entry still authorises deletion.
-- **Shared:** unlocking from one client unlocks the vault for every client of that process. There is
-  no per-client token.
-- **Unlock is idempotent:** calling it again with the correct password just extends `expires_at`.
-
-## 6. Use-case flows
-
-### 6.1 Provision a vault
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-    participant Core as age-inbox-core
-    participant FS as Vault directory
-
-    C->>S: POST /inbox {name, password, permissions?}
-    S->>S: validate name, then merge permissions over defaults
-    S->>Core: create_vault(vaults_dir, name, password, permissions)
-    Core->>Core: derive_keys(password, name) - Argon2id
-    Core->>FS: mkdir <vaults_dir>/<name>
-    Core->>FS: write .inbox-age.config (public-key + permissions)
-    Core-->>S: public_key
-    S-->>C: 200 {success: true, public_key: "age1..."}
-```
-
-```bash
-curl -sS -X POST http://localhost:3000/inbox \
-  -H 'content-type: application/json' \
-  -d '{"name":"my-vault","password":"super-secret","permissions":{"allow_subfolders":true}}'
-```
+V2 always uses:
 
 ```json
-{ "success": true, "public_key": "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszq9g4qvz" }
+{"error":{"code":"vault_locked","message":"Vault is locked"}}
 ```
 
-**Persist the public key now** — no endpoint returns it later. Errors: `400` invalid name,
-`409` vault exists, `415`/`400`/`422` malformed request.
-
-### 6.2 Upload at the vault root
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-    participant Core as age-inbox-core
-    participant FS as Vault directory
-
-    C->>S: POST /inbox/{name}/upload (multipart: file, filename?, origin?, extended?)
-    S->>S: validate name, read config, check allow_upload (403 if denied)
-    S->>FS: create drop-<hex>.age.tmp and drop-<hex>.meta.age.tmp
-    S->>Core: stream multipart file part through age::Encryptor -> .age.tmp
-    S->>Core: encrypt FileMetadata JSON -> .meta.age.tmp
-    S->>FS: rename .meta.age.tmp -> .meta.age, then .age.tmp -> .age
-    S-->>C: 200 {message: "File drop-<hex>.age uploaded successfully"}
-```
-
-```bash
-curl -sS -X POST http://localhost:3000/inbox/my-vault/upload \
-  -F 'file=@report.pdf' \
-  -F 'origin=web-form' \
-  -F 'extended={"tag":"monthly"}'
-```
-
-Notes:
-
-- The `file` part is required; without it the request fails `400`.
-- `filename` is optional. Priority: a non-empty `filename` field, otherwise the multipart file
-  part's filename. If neither exists, `400`.
-- Any unrecognised multipart field is stored in the sidecar's `extended` object as a string.
-- Non-file fields are capped at **64 KiB** each (`413` beyond that).
-- Total body size is capped by `MAX_UPLOAD_SIZE_BYTES` (1 GiB default); exceeding it rejects the
-  request.
-- A non-multipart `Content-Type` is rejected with `415`.
-
-### 6.3 Upload into a subfolder
-
-Same as [§6.2](#62-upload-at-the-vault-root) with a path segment:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-    participant FS as Vault directory
-
-    C->>S: POST /inbox/{name}/upload/{path}
-    S->>S: check allow_upload, then allow_subfolders (403 if denied)
-    S->>S: validate subpath (no "..", no leading "/", no "\") -> 400 if invalid
-    S->>FS: create_dir_all(vault_dir/path) then upload as in 6.2
-    S-->>C: 200 {message: "File <path>/drop-<hex>.age uploaded successfully"}
-```
-
-```bash
-curl -sS -X POST http://localhost:3000/inbox/my-vault/upload/2026/september \
-  -F 'file=@report.pdf'
-```
-
-Subfolders are created on demand. A vault with the default `allow_subfolders: false` returns `403`.
-
-### 6.4 Unlock
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-    participant Core as age-inbox-core
-    participant M as unlocked_vaults
-
-    C->>S: POST /inbox/{name}/unlock {password}
-    S->>S: read config, check allow_lock_unlock (403 if denied)
-    S->>Core: unlock_vault(...) on a blocking thread
-    Core->>Core: derive_keys(password, name)
-    alt derived recipient == stored public key
-        Core->>M: insert {identity, expires_at: now + 1h}
-        Core-->>S: Ok
-        S-->>C: 200 {message: "Vault my-vault unlocked for 1 hour"}
-    else mismatch
-        Core-->>S: InvalidPassword
-        S-->>C: 401 {error: "Invalid password"}
-    end
-```
-
-```bash
-curl -sS -X POST http://localhost:3000/inbox/my-vault/unlock \
-  -H 'content-type: application/json' \
-  -d '{"password":"super-secret"}'
-```
-
-### 6.5 Enumerate files
-
-Two variants, depending on whether you can decrypt metadata:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-
-    rect rgb(240,240,240)
-    Note over C,S: Unlocked listing (needs password + allow_list)
-    C->>S: GET /inbox/{name}/list
-    S->>S: load identity or 401
-    S->>S: walk_dir, decrypt each .meta.age sidecar
-    S-->>C: 200 [{path, filename, origin, size}]
-    end
-
-    rect rgb(240,240,240)
-    Note over C,S: Raw listing (no unlock)
-    C->>S: GET /inbox/{name}/raw/list
-    S->>S: walk_dir, require a sidecar to exist, stat size
-    S-->>C: 200 [{path, size}]
-    end
-```
-
-```bash
-curl -sS http://localhost:3000/inbox/my-vault/list
-```
-
-```json
-[
-  { "path": "drop-9f2c...f607.age", "filename": "report.pdf", "origin": "web-form", "size": 35120 }
-]
-```
-
-```bash
-curl -sS http://localhost:3000/inbox/my-vault/raw/list
-```
-
-```json
-[ { "path": "drop-9f2c...f607.age", "size": 35120 } ]
-```
-
-Both walk the vault recursively and both exclude `.meta.age` files. They differ in failure
-behaviour:
-
-- `list` requires an unlocked vault (`401` otherwise) and **skips** any payload whose sidecar is
-  missing or cannot be decrypted.
-- `raw/list` works while locked and **skips** any payload that has no sidecar on disk.
-
-`size` is always the ciphertext size on disk in both endpoints.
-
-### 6.6 Read metadata
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-
-    C->>S: GET /inbox/{name}/metadata/{path.age}
-    S->>S: path must end in .age and not .meta.age -> 400 otherwise
-    S->>S: check allow_metadata, then load identity or 401
-    S->>S: decrypt sidecar, then overwrite filesize with ciphertext size
-    S-->>C: 200 {filename, origin, filesize, ...extended}
-```
-
-```bash
-curl -sS http://localhost:3000/inbox/my-vault/metadata/drop-9f2c...f607.age
-```
-
-```json
-{ "filename": "report.pdf", "origin": "web-form", "filesize": 35120, "tag": "monthly" }
-```
-
-Missing sidecar → `404`. See [§9](#9-size-and-range-semantics) about `filesize`.
-
-### 6.7 Download a whole file
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-    participant Core as age-inbox-core
-
-    C->>S: GET /inbox/{name}/download/{path.age}
-    S->>S: check allow_download, then load identity or 401
-    S->>S: resolve Content-Disposition filename from sidecar
-    S->>Core: stream-decrypt ciphertext -> plaintext
-    S-->>C: 200 application/octet-stream (chunked, Accept-Ranges: bytes)
-```
-
-```bash
-curl -sS -OJ http://localhost:3000/inbox/my-vault/download/drop-9f2c...f607.age
-```
-
-The `Content-Disposition` filename comes from the metadata sidecar, falling back to the storage name
-with `.age` stripped.
-
-### 6.8 Download a byte range
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-    participant Core as age-inbox-core
-
-    C->>S: GET /inbox/{name}/download/{path.age}  Range: bytes=0-1023
-    S->>S: read plaintext total size from sidecar
-    alt sidecar has filesize
-        S->>Core: decrypt_age_file_range_to_writer(identity, path, start, end)
-        Core-->>S: plaintext slice (streamed, O(chunk) memory)
-        S-->>C: 206 partial content + Content-Range
-    else no filesize in sidecar
-        S->>Core: decrypt whole file into memory (fallback)
-        S-->>C: 206 partial content + Content-Range
-    end
-```
-
-```bash
-curl -sS -H 'Range: bytes=0-1023' \
-  -D - -o part.bin \
-  http://localhost:3000/inbox/my-vault/download/drop-9f2c...f607.age
-```
-
-```
-HTTP/1.1 206 Partial Content
-content-type: application/octet-stream
-content-length: 1024
-accept-ranges: bytes
-content-range: bytes 0-1023/34912
-content-disposition: attachment; filename="report.pdf"
-```
-
-Supported range forms: `bytes=a-b`, `bytes=a-` (to end) and `bytes=-n` (last `n` bytes, `n <= size`).
-Multi-range requests and unsatisfiable ranges return `416` with `Content-Range: bytes */<size>` and a
-**plain-text** body.
-
-Only `GET /inbox/{name}/raw/download/{path}` supports *cheap* seeking — it reads ciphertext directly.
-Decrypted ranges always require decrypting from the start of the stream, so the transfer is cheap but
-the server-side CPU is not.
-
-### 6.9 Delete
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-
-    rect rgb(240,240,240)
-    Note over C,S: Decrypted path (requires unlock)
-    C->>S: DELETE /inbox/{name}/delete/{path}
-    S->>S: check allow_delete, require an entry in unlocked_vaults -> 403 otherwise
-    S->>S: remove payload, then remove sidecar if present
-    S-->>C: 200 (empty body)
-    end
-
-    rect rgb(240,240,240)
-    Note over C,S: Raw path (works locked)
-    C->>S: DELETE /inbox/{name}/raw/delete/{path}
-    S->>S: check allow_delete
-    S->>S: remove payload, then remove sidecar if present
-    S-->>C: 200 (empty body)
-    end
-```
-
-```bash
-curl -sS -X DELETE http://localhost:3000/inbox/my-vault/raw/delete/drop-9f2c...f607.age -o /dev/null -w '%{http_code}\n'
-```
-
-Both variants delete the payload and its sidecar. Deletion is **not** reversible and there is no undo
-or soft-delete. No `.age` suffix validation is performed here, but the resolved path must stay
-inside the vault directory.
-
-### 6.10 Lock
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-
-    C->>S: POST /inbox/{name}/lock
-    S->>S: check allow_lock_unlock
-    S->>S: remove entry from unlocked_vaults
-    alt entry existed
-        S-->>C: 200 {message: "Vault my-vault locked"}
-    else nothing to lock
-        S-->>C: 404 {error: "Vault not unlocked"}
-    end
-```
-
-### 6.11 Raw access while locked
-
-A client without the password can still work with ciphertext:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant S as Server
-    participant FS as Vault directory
-
-    C->>S: GET /inbox/{name}/raw/list
-    S-->>C: [{path, size}]
-    C->>S: GET /inbox/{name}/raw/download/{path}  Range: bytes=0-1023
-    S->>FS: seek and stream ciphertext
-    S-->>C: 206 application/octet-stream
-```
-
-This is the intended way to back up or mirror a vault without the password. Treat it as
-unauthenticated access to ciphertext (and, if `allow_delete` is on, to deletion).
-
-## 7. Error model
-
-Successful control operations return `200` with a JSON body (except deletes, which return `200` with
-an empty body). Failures return an HTTP status plus, for handler-generated errors:
-
-```json
-{ "error": "Vault already exists" }
-```
-
-Statuses used across the API:
-
-| Status | Meaning |
-|--------|---------|
-| `200` | Success |
-| `206` | Partial content (range request honoured) |
-| `400` | Invalid name/subpath, malformed multipart, missing `file`, missing filename, path not `.age`, field over 64 KiB |
-| `401` | Invalid password, or vault is locked / unlock expired |
-| `403` | Denied by vault permission, or subfolders disabled, or vault locked for delete |
-| `404` | Vault, config, file or sidecar not found; lock requested on an unlocked-free vault |
-| `409` | Vault already exists |
-| `413` | A non-file multipart field exceeded 64 KiB |
-| `415` | Wrong `Content-Type` (e.g. upload not `multipart/form-data`) |
-| `416` | Range not satisfiable (plain-text body plus `Content-Range: bytes */<size>`) |
-| `422` | JSON body structurally invalid (e.g. unknown field on `POST /inbox`) |
-| `500` | I/O, crypto or serialization failure inside the server |
-
-Not every error goes through the `{ "error": ... }` shape: extractor rejections produced by Axum
-before a handler runs (JSON syntax/type errors, unmatched routes, method mismatches) use Axum's
-default plain-text responses. Treat the status code as authoritative and the body as best-effort.
-
-## 8. Permission enforcement details
-
-- Config is re-read from disk on **every** request, so a policy change applies to the next request
-  without a restart. There is no caching layer.
-- The config parser is lenient: a missing or unparseable `permissions` line falls back to defaults
-  (permissive except `allow_subfolders`).
-- `POST /inbox` and `GET /inbox/{name}/config` ignore permissions; `config` returns only the
-  permission object, never the public key.
-- Upload checks `allow_upload` first, then `allow_subfolders` for path uploads.
-
-## 9. Size and range semantics
-
-`filesize`/`size` do not mean the same thing everywhere. This is the single most confusing part of
-the current API:
-
-| Where | Field | Meaning |
-|-------|-------|---------|
-| Sidecar JSON (as written on upload) | `filesize` | **Plaintext** bytes uploaded |
-| `GET .../metadata/{path}` | `filesize` | **Ciphertext** bytes on disk (handler overwrites the sidecar value) |
-| `GET .../list` | `size` | **Ciphertext** bytes on disk |
-| `GET .../raw/list` | `size` | **Ciphertext** bytes on disk |
-| `GET .../download/{path}` range | `Content-Range` total | **Plaintext** bytes (from the sidecar) |
-
-Practical guidance: if you need the download size of the decrypted content, do not trust
-`/metadata`; read the sidecar through the range response (`Content-Range: bytes .../N`) or track the
-plaintext size at upload time. Ciphertext size is always strictly larger than plaintext because of
-`age` framing and headers.
-
-## 10. Failure and concurrency semantics
-
-- **Upload is commit-on-rename.** Payload and sidecar are streamed to `*.tmp` files and renamed into
-  place only after both are complete; a `CleanupGuard` removes the temporaries if the request aborts.
-  A client disconnect mid-upload leaves no `drop-*.age` file behind (only the ephemeral `.tmp`, which
-  is cleaned up on the error path).
-- **Sidecar-before-payload ordering.** The metadata sidecar is renamed first. A crash between the two
-  renames leaves an orphan `.meta.age` with no payload; both `list` and `raw/list` only consider
-  `.age` payloads, so it is never returned.
-- **No cross-request transactions.** Concurrent uploads are independent and use random names, so they
-  do not collide.
-- **Delete vs. download races are not coordinated.** A download that has already opened the file
-  continues; a delete in parallel removes the path. There is no locking per file.
-- **One unlock session per vault per process.** Unlocking affects every client. Running multiple
-  server instances against the same vault directory does not share sessions, and concurrent writers
-  are not coordinated beyond filesystem semantics.
-
-## 11. End-to-end client recipe
-
-A complete write-then-read round trip:
-
-```bash
-BASE=http://localhost:3000
-VAULT=my-vault
-PASS=super-secret
-
-# 1. Provision
-KEY=$(curl -sS -X POST "$BASE/inbox" \
-  -H 'content-type: application/json' \
-  -d "{\"name\":\"$VAULT\",\"password\":\"$PASS\"}" | jq -r .public_key)
-echo "public key: $KEY"
-
-# 2. Upload
-curl -sS -X POST "$BASE/inbox/$VAULT/upload" \
-  -F 'file=@report.pdf' -F 'origin=web-form'
-
-# 3. Unlock
-curl -sS -X POST "$BASE/inbox/$VAULT/unlock" \
-  -H 'content-type: application/json' -d "{\"password\":\"$PASS\"}"
-
-# 4. Find the storage path
-PATH_IN_VAULT=$(curl -sS "$BASE/inbox/$VAULT/list" | jq -r '.[0].path')
-
-# 5. Download
-curl -sS -OJ "$BASE/inbox/$VAULT/download/$PATH_IN_VAULT"
-
-# 6. Lock again
-curl -sS -X POST "$BASE/inbox/$VAULT/lock"
-```
-
-Without the password, steps 3–5 are replaced by `raw/list` + `raw/download`, which yield ciphertext.
-
-## 12. Related documents
-
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — internal structure and state ownership.
-- [`API.md`](API.md) — endpoint-by-endpoint reference.
-- [`CRYPTO_MODEL.md`](CRYPTO_MODEL.md) — key derivation and threat model.
-- [`openapi.yaml`](openapi.yaml) — machine-readable contract.
+Stable v2 codes include `invalid_name`, `invalid_path`, `invalid_query`, `missing_path`,
+`invalid_multipart`, `missing_file`, `missing_filename`, `invalid_metadata`, `payload_too_large`,
+`unsupported_media_type`, `invalid_json`, `invalid_request`, `vault_exists`, `vault_not_found`,
+`vault_config_missing`, `invalid_vault_config`, `vault_permissions_missing`, `invalid_password`,
+`vault_locked`, `vault_unlock_expired`, `permission_denied`, `subfolders_not_allowed`,
+`metadata_not_found`, `file_not_found`, `range_not_satisfiable`, `route_not_found`,
+`method_not_allowed`, `crypto_error`, `storage_error`, `metadata_error`, `internal_error`.
+
+V2 `416` uses the JSON envelope with `Content-Range: bytes */N`. V1 `416` remains plain text
+`Range not satisfiable` with the same header. Unknown v2 routes/methods return structured JSON
+404/405; v1 keeps Axum defaults.
+
+## 7. Size semantics
+
+| Location | Field | Meaning |
+|---|---|---|
+| Encrypted sidecar JSON | `filesize` | Optional plaintext bytes counted during upload |
+| v1 `/list` and `/metadata.filesize` | `size` / `filesize` | Ciphertext bytes on disk (legacy) |
+| v1 raw list | `size` | Ciphertext bytes on disk |
+| v2 list | `ciphertext_size` | Ciphertext bytes on disk |
+| v2 metadata | `plaintext_size` | Optional sidecar plaintext bytes |
+| v2 metadata | `ciphertext_size` | Ciphertext bytes on disk |
+| v2 upload response | `plaintext_size` | Plaintext bytes streamed |
+| `Content-Range` on decrypted Range | total | Authenticated plaintext bytes from payload |
+| `Content-Range` on raw Range | total | Ciphertext bytes on disk |
+
+The payload is the source of truth for decrypted Range sizing even if the sidecar is missing
+`filesize` or contains a stale/wrong value. Sidecars without `filesize` are valid.
+
+## 8. Compatibility and migration
+
+Existing valid vaults continue to work without re-encryption: same identity derivation, config,
+file names, binary age payloads and sidecar JSON. Historical configs without complete `permissions`
+fail closed with `Vault permissions are missing; update .inbox-age.config with explicit
+permissions`; add the permission JSON line manually—keys and ciphertext do not change. Incomplete
+payloads without sidecars are skipped by listing. New clients should use `/v2` query paths,
+explicit size names and structured errors; v1 remains available for old clients.

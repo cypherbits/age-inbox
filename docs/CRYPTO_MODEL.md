@@ -1,162 +1,91 @@
 # Age Inbox Cryptographic Model
 
-> Related: [`PROTOCOL.md`](PROTOCOL.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) ·
-> [`SPECIFICATION.md`](SPECIFICATION.md) · [`../crates/age-inbox-core/API.md`](../crates/age-inbox-core/API.md)
+> Normative details: [`SPECIFICATION.md`](SPECIFICATION.md) · HTTP behavior: [`PROTOCOL.md`](PROTOCOL.md)
 
-## What this project does
+## Layers
 
-Age Inbox is a secure drop-off model built on top of `age` encryption. Instead of sharing a private
-key with uploaders, each inbox exposes only a public key. Conceptually, anyone holding that public
-key can encrypt data for the inbox, while only the owner who knows the password can reconstruct the
-matching private key and decrypt content.
+Age Inbox uses the age v1 format through the Rust `age` crate (the library behind `rage`). It does
+not define custom cryptography. `age` provides X25519 recipient encryption, STREAM chunk
+encryption/authentication and binary file framing. Age Inbox adds deterministic vault identities,
+storage conventions and inbox semantics.
 
-This is why it behaves like an inbox: write access can be broad, while read access remains
-restricted to whoever can derive the private key from the password.
+Classic X25519 is the vault format. The `age` dependency explicitly enables `legacy` (writing and
+reading classic recipients) instead of `legacy-decrypt` only. Post-quantum recipients are not part
+of this version.
 
-### How this model maps to the REST service
+## Deterministic identity
 
-The reference service encrypts **server-side**. A client uploads plaintext to
-`POST /inbox/{name}/upload`; the server loads the recipient from `.inbox-age.config` and encrypts
-before writing to disk. Consequences:
+A vault keypair is derived from `(password, vault_name)`:
 
-- The public key is **not** an upload credential. No REST request sends or requires key material,
-  and knowing the recipient grants no read access. Upload access is governed solely by network
-  reachability and the vault's `allow_upload` flag.
-- The server necessarily handles the plaintext in transit. This is **not** end-to-end encryption:
-  use TLS, and treat the host as trusted with respect to file contents.
-- The public key is returned once, by `POST /inbox`. It identifies the vault's recipient and
-  supports tooling that produces ciphertext out of band. There is **no HTTP endpoint that accepts
-  pre-encrypted payloads**, so out-of-band encryption means writing the `.age` file *and* a matching
-  `.meta.age` sidecar into the vault directory directly. A payload placed without a sidecar is
-  skipped by `list`/`raw/list` and fails to download (`500`).
+1. Salt: 16 bytes = first up to 16 UTF-8 bytes of the vault name, padded at index `i` with
+   `i ^ 0xAA` when the name is shorter; longer names use only the first 16 bytes.
+2. Argon2id v0x13 with explicit parameters: 19 MiB memory, 2 iterations, 1 lane, 32-byte output,
+   no associated data or key id.
+3. Encode as uppercase Bech32 `AGE-SECRET-KEY-...` and parse as an `age::x25519::Identity`; derive
+   the public recipient with `to_public()`.
 
-## Layer on top of age
+The password, raw derived bytes and encoded secret use zeroizing buffers. No password hash,
+verifier or private key is written to disk. Verification re-derives the candidate identity and
+compares its public recipient with the stored public recipient.
 
-The project does not replace `age`; it composes around it:
+Only the first 16 bytes of the vault name contribute to the salt; that historical construction is
+kept for compatibility. Renaming a vault or using a different name changes the identity.
 
-- It uses `age` X25519 recipient encryption for file payloads.
-- It stores only public identity material in vault configuration.
-- It derives private identity material on demand from a password.
-- It refuses passphrase-mode (`scrypt`) `age` payloads, which are not part of the vault data model.
+## Storage
 
-In short, `age` provides the encryption primitives, and Age Inbox adds an inbox-oriented key
-lifecycle and storage model.
+- Payloads are binary `.age` files encrypted to the vault recipient.
+- `.meta.age` sidecars contain encrypted JSON metadata, encrypted to the same recipient.
+- `.inbox-age.config` contains the public recipient and permission flags.
+- Payload and sidecar are independent age files associated by filename; the format does not
+  cryptographically bind a sidecar to a payload or identify an uploader.
 
-## Key Derivation Strategy
+Metadata sidecar `filesize` is recorded as plaintext upload size. It is optional and is never
+trusted for decryption or HTTP Range sizing, which authenticate the payload's final chunk instead.
 
-A vault keypair is deterministically derived from:
+## Streaming and partial reads
 
-- the user password, and
-- the vault name.
+Age payloads are a sequence of 64 KiB plaintext chunks (64 KiB + 16-byte tag ciphertext chunks)
+encrypted with ChaCha20-Poly1305 using a key derived from the file key and nonce. The final chunk
+is marked as final; a truncated stream that never authenticates a final chunk is rejected.
 
-The derivation process (`crypto::derive_keys`) is:
+The library deals only with binary age files. For full decryption, `DecryptedFile::copy_all`
+streams and authenticates every chunk.
 
-1. Build a **16-byte salt** from the vault name:
-   - bytes `0..min(len, 16)` are the first bytes of the UTF-8 name;
-   - any remaining bytes are filled with `i ^ 0xAA` (a fixed domain-separation pattern so short and
-     long names both produce a stable 16-byte salt).
-2. Run `argon2::Argon2::default()` — **Argon2id** (version `0x13`, the RustCrypto defaults: 19 MiB
-   memory, 2 iterations, 1 lane) — over the password and salt to produce **32 bytes**.
-3. Encode those 32 bytes as an uppercase `AGE-SECRET-KEY-...` Bech32 string.
-4. Parse that string as an `age` X25519 `Identity` (private key).
-5. Compute the corresponding `Recipient` (public key) from the identity.
-6. Zeroize the raw 32-byte buffer; intermediate secret strings are wrapped in `Zeroizing`.
+For ranges, `DecryptedFile` wraps a generic `Read + Seek` source in the `age` stream reader:
 
-Because derivation is deterministic, the same password plus vault name always recreates the same
-keypair. Nothing secret needs to be stored for that to work.
+- `plaintext_len()` seeks to the ciphertext end, authenticates the final chunk and returns the
+  plaintext length. The upstream implementation reads only the last chunk (at most about 64 KiB
+  of ciphertext) and restores the source position.
+- `read_exact_range(start, end, writer)` computes length, seeks the ciphertext to the start of
+  the chunk containing `start`, decrypts only chunks intersecting the range and writes exactly
+  the requested plaintext bytes. It does not traverse the ciphertext prefix or buffer the whole
+  file/range in memory.
+- Readers use a small `BufReader` directly over the binary file, never `ArmoredReader` (its seek
+  implementation may scan the whole source to find the end of armored text).
 
-### Consequences of the salt construction
+Go's `age` exposes the same capability as `DecryptReaderAt` over an `io.ReaderAt`; Rust uses a
+cursor-based `Read + Seek` stream. For one server response the semantics are equivalent.
+The HTTPS layer wraps this synchronous reader into a bounded channel on a blocking worker and
+applies backpressure; a client disconnect cancels the writer.
 
-Two properties follow directly from step 1 and matter operationally:
+Partial verification is limited by design: a ranged read authenticates the final chunk used for
+sizing and the chunks it decrypts, not the omitted chunks.
 
-- **The vault name is key-derivation context, not a label.** Renaming the vault directory (or
-  supplying a different name at unlock time) yields a different salt, hence a different keypair, and
-  the stored ciphertext becomes permanently undecryptable.
-- **Only the first 16 bytes of the name affect the salt.** Names that share their first 16 UTF-8
-  bytes collide: for the same password they derive the same keypair. Keep names short and distinct,
-  and treat the name as part of the security perimeter.
+## Memory and exposure
 
-## Password and secret handling
+- Password buffers are handed to the server handlers inside `Zeroizing<String>` and dropped after
+  derivation; derived key buffers and encoded secrets are zeroized.
+- The server keeps derived identities in memory while a vault unlock window is active, protected
+  by process and OS boundaries. Lock/expiry removes the entry; process memory and core dumps
+  remain sensitive while unlocked.
+- The server handles plaintext during server-side uploads and decrypted downloads. Transport
+  security (TLS), host hardening and filesystem access controls remain necessary.
+- Metadata plaintext read is bounded to 256 KiB; multipart non-file fields are bounded to 64 KiB
+  each; upload bodies are bounded by `MAX_UPLOAD_SIZE_BYTES`.
 
-The implementation minimises secret lifetime in memory:
+## Compatibility references
 
-- Incoming password buffers are consumed for derivation and not persisted by design.
-- Temporary key-material bytes are zeroized after use (`zeroize`).
-- Intermediate secret strings use zeroizing wrappers so they are wiped on drop.
-- The derived identity is held in memory only for the duration of an unlock session (one hour by
-  default in the server) and removed on expiry or explicit lock.
-
-No plaintext private key is written to disk, and no password verifier or hash is stored either.
-
-## Unlock and verification
-
-There is no stored password hash. Verification works by re-derivation:
-
-1. Derive a candidate keypair from the supplied password and vault name.
-2. Compare the derived **public** recipient with the `public-key` stored in `.inbox-age.config`.
-3. If they match, the derived identity is placed in the caller's unlock map with an expiry.
-4. If they differ, the password is rejected.
-
-The comparison is over public values, so it does not need to be constant-time. Security rests on the
-cost of guessing the password with Argon2id, not on the comparison.
-
-## What is stored at rest
-
-For each inbox vault, the system stores:
-
-- the public key (recipient) in `.inbox-age.config`;
-- encrypted payload files (`*.age`);
-- encrypted metadata sidecars (`*.meta.age`);
-- non-secret vault settings (permission flags).
-
-The private key is never written as a file.
-
-## Encryption flow (inbox write path)
-
-When data is received for a vault:
-
-1. The stored public key is loaded from `.inbox-age.config`.
-2. An `age` encryptor is created for that recipient.
-3. Content is streamed straight into the encryptor and written to disk as it arrives, without
-   buffering the whole payload.
-4. Metadata is serialized to JSON and encrypted with the same recipient into a sidecar.
-
-This keeps memory usage stable for large files and avoids buffering full payloads in RAM. The server
-handles the plaintext while encrypting, but it cannot decrypt afterwards: it stores neither a
-password nor a private key, so stored content is readable only after an unlock.
-
-## Decryption flow (owner read path)
-
-To decrypt content, the owner provides the vault password:
-
-1. The system derives a keypair from password + vault name.
-2. It verifies access by checking that the derived public key matches the stored public key.
-3. On success, the derived private identity is held in memory for a limited unlock window.
-4. Decryption reads the encrypted file and streams plaintext to the caller; range reads decrypt from
-   the start of the stream and stop after the requested bytes.
-
-When the unlock window expires or a lock action is triggered, the in-memory unlock state is removed.
-Range decryption is a streaming operation, not random access: the server still performs work
-proportional to the start offset.
-
-## Security implications
-
-- Public-key encryption allows safe one-way drop-off semantics.
-- Confidentiality depends on password strength and Argon2id's resistance to brute force.
-- Deterministic derivation means the vault name is part of the key identity (see above).
-- Since private keys are reconstructed on demand and not persisted, a disk compromise yields
-  encrypted data and public metadata, not decryption keys.
-- The `raw/*` endpoints expose ciphertext to anyone with network access; they never expose plaintext,
-  but they do allow enumeration and (if `allow_delete` is enabled) deletion.
-- An unlocked process holds a live private key in memory. Treat process memory and core dumps as
-  sensitive, and prefer locking vaults when done.
-
-## Notes on password generation
-
-This project does not generate random user passwords internally. The user supplies the password, and
-the system derives cryptographic key material from it.
-
-Operationally, strong, high-entropy passwords are essential because they are the root secret for
-private key reconstruction. Remember that changing the password is not a provided operation: a new
-password implies a new keypair, so existing ciphertext must be decrypted with the old password and
-re-uploaded under the new one.
+- Compatibility vectors and a vault generated with Age Inbox 0.1.0 (`age` 0.11.3) live in
+  `crates/age-inbox/tests/` and must decrypt unchanged after dependency updates.
+- Range and seek expectations follow the C2SP age specification: 64 KiB chunks and final-chunk
+  authentication for end-relative seeks.

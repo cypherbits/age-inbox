@@ -36,6 +36,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry and build
         uses: actions/cache@v4
@@ -51,10 +53,21 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Build (workspace, all targets)
-        run: cargo build --workspace --all-targets --locked
+        run: cargo build --workspace --all-features --all-targets --locked
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --all-features --locked
+
+      - name: Validate OpenAPI contract
+        run: |
+          python -m pip install --quiet openapi-spec-validator
+          python scripts/validate_openapi.py
 
       - name: Report result on PR
         if: ${{ always() }}
@@ -67,7 +80,7 @@ jobs:
           PR="${PR_INPUT#\#}"
           SHA="$(git rev-parse --short HEAD)"
           if [ "$JOB_STATUS" = "success" ]; then
-            gh pr comment "$PR" --body "✅ **PR Check** passed on \`$SHA\`: it builds and all tests pass. Ready to merge. ([log]($RUN_URL))"
+            gh pr comment "$PR" --body "✅ **PR Check** passed on \`$SHA\`: build, lint, tests and OpenAPI validation pass. ([log]($RUN_URL))"
             gh pr edit "$PR" --add-label "verified" || true
           else
             gh pr comment "$PR" --body "❌ **PR Check** failed on \`$SHA\`. Review the result before merging. ([log]($RUN_URL))"

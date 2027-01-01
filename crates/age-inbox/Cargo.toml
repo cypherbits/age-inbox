@@ -1,0 +1,32 @@
+[package]
+name = "age-inbox"
+description = "Reusable cryptographic inbox core built on age"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "age_inbox"
+path = "src/lib.rs"
+
+[features]
+default = ["storage-json"]
+storage-json = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+age.workspace = true
+argon2.workspace = true
+bech32.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "crypto_benches"
+harness = false

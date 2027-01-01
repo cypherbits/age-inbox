@@ -1,24 +1,22 @@
-FROM rust:1.94-trixie as builder
+FROM rust:1.94-trixie AS builder
 
 WORKDIR /usr/src/app
 
-COPY Cargo.toml Cargo.lock* ./
-COPY src ./src
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY tests ./tests
 
-RUN cargo test && cargo build --release --bin age-inbox-server
+RUN cargo test --workspace --all-features --locked \
+    && cargo build --release --locked --bin age-inbox-server
 
 FROM debian:trixie-slim
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /usr/src/app/target/release/age-inbox-server /usr/local/bin/age-inbox
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/src/app/target/release/age-inbox-server /usr/local/bin/age-inbox-server
 
 RUN mkdir -p /app/vaults
-ENV VAULTS_DIR=/app/vaults
 
 EXPOSE 3000
 
-CMD ["age-inbox"]
+CMD ["age-inbox-server", "--vaults-dir", "/app/vaults"]
