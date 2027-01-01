@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "age-inbox"
-version = "0.1.0"
+version = "0.15.0"
 dependencies = [
  "age",
  "argon2",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "age-inbox-server"
-version = "0.1.0"
+version = "0.15.0"
 dependencies = [
  "age",
  "age-inbox",
