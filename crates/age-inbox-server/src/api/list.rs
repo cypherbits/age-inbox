@@ -1,3 +1,4 @@
+use axum::extract::rejection::PathRejection;
 use axum::extract::Path;
 use axum::extract::State;
 use axum::Json;
@@ -10,7 +11,7 @@ use super::error::{ApiError, V1Error};
 use super::response::basename_from_metadata;
 use super::state::{AppState, SessionFailure};
 use super::types::{FileEntry, ListedFile, ListedFileV2, RawListedFile, RawListedFileV2};
-use super::util::{load_vault, run_blocking};
+use super::util::{load_vault, map_path_rejection, run_blocking};
 
 pub fn session_failure_to_error(failure: SessionFailure, legacy_delete: bool) -> ApiError {
     match failure {
@@ -117,8 +118,9 @@ pub async fn list_v1(
 
 pub async fn list_v2(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Vec<ListedFileV2>>, ApiError> {
+    let Path(name) = path.map_err(map_path_rejection)?;
     // v2 never leaks original metadata when allow_metadata is disabled.
     let entries = list_service(&state, &name, false).await?;
     Ok(Json(
@@ -191,8 +193,9 @@ pub async fn raw_list_v1(
 
 pub async fn raw_list_v2(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Vec<RawListedFileV2>>, ApiError> {
+    let Path(name) = path.map_err(map_path_rejection)?;
     let entries = raw_list_service(&state, &name).await?;
     Ok(Json(
         entries

@@ -150,6 +150,11 @@ curl -sS -X POST "http://localhost:3000/v2/inbox/$VAULT/lock"
 
 Uploads also enforce 64 KiB per non-file multipart field and 256 KiB serialized metadata.
 
+CORS is enabled only when `CORS_ALLOWED_ORIGINS` is set. `CORS_ALLOW_CREDENTIALS=true` cannot be
+combined with a wildcard (`*`) origin, methods, headers or exposed headers; the server rejects that
+configuration at startup with a clear error instead of panicking. When embedding the router, use
+`age_inbox_server::api::try_router` to handle configuration errors as `Result`.
+
 ## Vault storage
 
 ```

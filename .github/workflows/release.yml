@@ -67,13 +67,15 @@ jobs:
         if: ${{ steps.resolve_tag.outputs.tag != '' }}
         env:
           RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag }}
         run: |
           set -euo pipefail
           python - <<'PY'
+          import os
           import re
           from pathlib import Path
 
-          version = "${{ steps.resolve_tag.outputs.version }}"
+          version = os.environ["RELEASE_VERSION"]
           cargo_toml = Path("Cargo.toml")
           content = cargo_toml.read_text(encoding="utf-8")
           # The workspace package version is the first line-anchored version.
@@ -87,6 +89,36 @@ jobs:
               raise SystemExit("Could not update [workspace.package].version in Cargo.toml")
           cargo_toml.write_text(updated, encoding="utf-8")
           PY
+          # Keep Cargo.lock in sync with the workspace package version so
+          # Dockerfile's --locked builds succeed.
+          cargo update --workspace
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${RELEASE_TAG}"
+            if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+              # The automatic tag was created before the version commit: move
+              # both the branch and the tag so they include Cargo.toml/lock.
+              git push origin "HEAD:${GITHUB_REF_NAME}"
+              git tag -f "$RELEASE_TAG" HEAD
+              git push --force origin "refs/tags/${RELEASE_TAG}"
+            else
+              if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+                echo "Tag ${RELEASE_TAG} already exists on the remote; refusing to overwrite it for a manual release" >&2
+                exit 1
+              fi
+              git tag "$RELEASE_TAG" HEAD
+              git push origin "refs/tags/${RELEASE_TAG}"
+            fi
+          else
+            echo "Cargo version already matches ${RELEASE_VERSION}; no bump commit needed"
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
+              && ! git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              git tag "$RELEASE_TAG" HEAD
+              git push origin "refs/tags/${RELEASE_TAG}"
+            fi
+          fi
 
       - name: Set up Docker Buildx
         if: ${{ steps.resolve_tag.outputs.tag != '' }}
@@ -123,7 +155,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           CID=$(docker create age-inbox:release-${{ github.run_id }})
-          docker cp "$CID":/usr/local/bin/age-inbox "dist/age-inbox-${{ steps.resolve_tag.outputs.tag }}-linux-amd64"
+          docker cp "$CID":/usr/local/bin/age-inbox-server "dist/age-inbox-${{ steps.resolve_tag.outputs.tag }}-linux-amd64"
           docker rm "$CID"
 
       - name: Create a GitHub release

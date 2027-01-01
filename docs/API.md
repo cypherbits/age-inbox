@@ -68,6 +68,8 @@ the JSON error envelope and `Content-Range: bytes */N`.
 - `CORS_ALLOWED_ORIGINS` enables CORS when set (`*` or CSV); other `CORS_*` variables refine
   methods/headers/exposed headers/credentials/max-age. `CORS_ALLOWED_HEADERS` always includes
   `content-type` and `range` when a list is configured; exposed headers always include
-  `content-disposition`, `content-range`, `accept-ranges`.
+  `content-disposition`, `content-range`, `accept-ranges`. Wildcard `*` values cannot be combined
+  with `CORS_ALLOW_CREDENTIALS=true`; invalid combinations fail startup cleanly (`try_router`
+  returns an error), without a `tower-http` panic.
 - `MAX_UPLOAD_SIZE_BYTES` sets the router body limit; `RUST_LOG` configures tracing.
 - Vault directory is set only by `--vaults-dir` (the container command passes `/app/vaults`).

@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::rejection::QueryRejection;
+use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -13,7 +13,7 @@ use super::http_range::{evaluate_range, RangeDecision};
 use super::response::content_disposition;
 use super::state::AppState;
 use super::types::FileQuery;
-use super::util::{load_vault, required_query_path, run_blocking};
+use super::util::{load_vault, map_path_rejection, required_query_path, run_blocking};
 
 fn raw_display_filename(relative_path: &str) -> String {
     relative_path
@@ -108,10 +108,14 @@ pub async fn download_raw_v1(
 
 pub async fn download_raw_v2(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     query: Result<Query<FileQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
+    let Path(name) = match path {
+        Ok(path) => path,
+        Err(rejection) => return map_path_rejection(rejection).into_response(),
+    };
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejection) => {

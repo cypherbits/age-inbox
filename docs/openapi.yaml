@@ -977,7 +977,7 @@ paths:
       operationId: getFileMetadataV2
       tags: [Files]
       summary: Read decrypted metadata with explicit size fields
-      description: Requires `allow_metadata` and an active unlock. `plaintext_size` is the optional value recorded in the sidecar; `ciphertext_size` is the payload length on disk.
+      description: Requires `allow_metadata` and an active unlock. `plaintext_size` is the optional value recorded in the sidecar; `ciphertext_size` is the payload length on disk. Custom metadata is returned in the nested `extended` object so it cannot collide with server-defined fields.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
         - $ref: '#/components/parameters/FilePathQuery'
@@ -1496,8 +1496,9 @@ components:
       additionalProperties: true
     FileMetadataV2:
       type: object
-      description: Decrypted sidecar with explicit sizes. Extra flattened fields from encrypted `extended` metadata may appear.
-      required: [filename, origin, plaintext_size, ciphertext_size]
+      description: Decrypted sidecar with explicit sizes. Custom metadata from the encrypted `extended` map is returned inside the nested `extended` object, never flattened into the top-level response.
+      additionalProperties: false
+      required: [filename, origin, plaintext_size, ciphertext_size, extended]
       properties:
         filename:
           type: [string, 'null']
@@ -1511,4 +1512,7 @@ components:
           type: integer
           minimum: 0
           description: Payload ciphertext size on disk.
-      additionalProperties: true
+        extended:
+          type: object
+          description: Custom metadata fields recorded at upload. Keys such as `plaintext_size` or `ciphertext_size` here are uninterpreted user data and cannot override the top-level sizes.
+          additionalProperties: true

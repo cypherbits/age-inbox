@@ -231,7 +231,18 @@ fn openapi_v2_documents_error_and_range_shapes() {
     let properties = metadata_schema["properties"].as_mapping().unwrap();
     assert!(properties.contains_key("plaintext_size"));
     assert!(properties.contains_key("ciphertext_size"));
+    assert!(properties.contains_key("extended"));
     assert!(!properties.contains_key("filesize"));
+    assert_eq!(metadata_schema["additionalProperties"], false);
+    assert_eq!(
+        metadata_schema["properties"]["extended"]["additionalProperties"],
+        true
+    );
+    assert!(metadata_schema["required"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .any(|value| value.as_str() == Some("extended")));
 
     let upload = &root["paths"]["/v2/inbox/{name}/upload"]["post"];
     assert!(upload["description"]

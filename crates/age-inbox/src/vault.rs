@@ -86,6 +86,15 @@ pub fn create_vault(
         return Err(InboxError::VaultNotFound);
     }
 
+    let vault_dir = root.join(name);
+    // Fast fail before spending an Argon2 derivation on a duplicate name. The
+    // exclusive create_dir below remains the authoritative race check.
+    match std::fs::symlink_metadata(&vault_dir) {
+        Ok(_) => return Err(InboxError::VaultExists),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(InboxError::Io(error)),
+    }
+
     let keys = derive_keys(password, name)?;
     let public_key = keys.recipient.to_string();
     let config = VaultConfig {
@@ -93,7 +102,6 @@ pub fn create_vault(
         permissions,
     };
 
-    let vault_dir = root.join(name);
     match std::fs::create_dir(&vault_dir) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {

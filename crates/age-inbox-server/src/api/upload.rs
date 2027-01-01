@@ -1,5 +1,5 @@
 use axum::extract::multipart::{Multipart, MultipartError, MultipartRejection};
-use axum::extract::rejection::QueryRejection;
+use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -17,7 +17,7 @@ use super::error::{ApiError, V1Error};
 use super::response::is_multipart_content_type;
 use super::state::AppState;
 use super::types::{GenericRes, UploadQuery, UploadResV2};
-use super::util::load_vault;
+use super::util::{load_vault, map_path_rejection};
 
 const MAX_FIELD_BYTES: usize = 64 * 1024;
 const UPLOAD_CHANNEL_CAPACITY: usize = 8;
@@ -349,10 +349,14 @@ pub async fn upload_path_v1(
 
 pub async fn upload_v2(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     query: Result<Query<UploadQuery>, QueryRejection>,
     request: Request,
 ) -> Response {
+    let Path(name) = match path {
+        Ok(path) => path,
+        Err(rejection) => return map_path_rejection(rejection).into_response(),
+    };
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejection) => {

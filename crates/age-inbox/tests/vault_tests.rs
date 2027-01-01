@@ -229,3 +229,40 @@ fn entry_names(dir: &std::path::Path) -> Vec<String> {
     names.sort();
     names
 }
+
+#[test]
+fn duplicate_create_fails_before_touching_existing_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    create_vault(
+        dir.path(),
+        "existing",
+        "first-password",
+        VaultPermissions::default(),
+    )
+    .unwrap();
+    let config_path = dir.path().join("existing").join(".inbox-age.config");
+    let original = std::fs::read(&config_path).unwrap();
+    let error = create_vault(
+        dir.path(),
+        "existing",
+        "second-password",
+        VaultPermissions {
+            allow_delete: false,
+            ..VaultPermissions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, InboxError::VaultExists));
+    assert_eq!(std::fs::read(&config_path).unwrap(), original);
+
+    // Any pre-existing directory entry is also a conflict, even if it is not
+    // a valid vault yet.
+    std::fs::create_dir(dir.path().join("plain-dir")).unwrap();
+    let error =
+        create_vault(dir.path(), "plain-dir", "pw", VaultPermissions::default()).unwrap_err();
+    assert!(matches!(error, InboxError::VaultExists));
+    assert!(std::fs::read_dir(dir.path().join("plain-dir"))
+        .unwrap()
+        .next()
+        .is_none());
+}

@@ -1,4 +1,4 @@
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::http::StatusCode;
 use std::path::PathBuf;
 
@@ -34,6 +34,16 @@ pub async fn load_vault(state: &AppState, name: &str) -> Result<VaultHandle, Api
         Ok(VaultHandle { dir, config })
     })
     .await
+}
+
+/// Maps path extraction failures (for example invalid UTF-8 percent escapes)
+/// to the structured v2 error envelope instead of Axum's plain-text rejection.
+pub fn map_path_rejection(rejection: PathRejection) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_path",
+        rejection.body_text(),
+    )
 }
 
 pub fn map_json_rejection(rejection: JsonRejection) -> ApiError {

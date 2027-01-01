@@ -1,5 +1,5 @@
 use axum::body::{Body, Bytes};
-use axum::extract::rejection::QueryRejection;
+use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +19,7 @@ use super::list::session_failure_to_error;
 use super::response::{basename_from_metadata, content_disposition};
 use super::state::AppState;
 use super::types::FileQuery;
-use super::util::{load_vault, required_query_path, run_blocking};
+use super::util::{load_vault, map_path_rejection, required_query_path, run_blocking};
 
 const DOWNLOAD_CHANNEL_CAPACITY: usize = 4;
 
@@ -212,10 +212,14 @@ pub async fn download_v1(
 
 pub async fn download_v2(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     query: Result<Query<FileQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
+    let Path(name) = match path {
+        Ok(path) => path,
+        Err(rejection) => return map_path_rejection(rejection).into_response(),
+    };
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejection) => {

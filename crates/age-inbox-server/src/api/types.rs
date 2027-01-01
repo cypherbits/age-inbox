@@ -114,7 +114,8 @@ pub struct MetadataResV2 {
     pub origin: Option<String>,
     pub plaintext_size: Option<u64>,
     pub ciphertext_size: u64,
-    #[serde(flatten)]
+    /// Custom metadata is nested so user-controlled keys can never collide
+    /// with or duplicate the server-provided size fields.
     pub extended: HashMap<String, serde_json::Value>,
 }
 

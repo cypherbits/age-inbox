@@ -146,7 +146,7 @@ V2 `416` uses the JSON envelope with `Content-Range: bytes */N`. V1 `416` remain
 | v1 raw list | `size` | Ciphertext bytes on disk |
 | v2 list | `ciphertext_size` | Ciphertext bytes on disk |
 | v2 metadata | `plaintext_size` | Optional sidecar plaintext bytes |
-| v2 metadata | `ciphertext_size` | Ciphertext bytes on disk |
+| v2 metadata | `ciphertext_size` | Ciphertext bytes on disk; custom fields are nested under `extended` |
 | v2 upload response | `plaintext_size` | Plaintext bytes streamed |
 | `Content-Range` on decrypted Range | total | Authenticated plaintext bytes from payload |
 | `Content-Range` on raw Range | total | Ciphertext bytes on disk |

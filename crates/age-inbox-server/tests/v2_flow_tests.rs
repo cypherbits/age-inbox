@@ -148,9 +148,9 @@ async fn v2_full_owner_flow_is_shared_by_all_clients() {
     assert_eq!(metadata["origin"], "browser");
     assert_eq!(metadata["plaintext_size"], payload.len());
     assert_eq!(metadata["ciphertext_size"], ciphertext_size);
-    assert_eq!(metadata["tag"], "one");
-    assert_eq!(metadata["count"], 2);
-    assert_eq!(metadata["custom"], "extra-value");
+    assert_eq!(metadata["extended"]["tag"], "one");
+    assert_eq!(metadata["extended"]["count"], 2);
+    assert_eq!(metadata["extended"]["custom"], "extra-value");
     assert!(metadata.get("filesize").is_none());
 
     let download = other_client
@@ -453,4 +453,97 @@ async fn v2_legacy_config_without_permissions_fails_closed_without_rewriting() {
         std::fs::read_to_string(Path::new(&vault_dir).join(".inbox-age.config")).unwrap(),
         original
     );
+}
+
+#[tokio::test]
+async fn v2_metadata_nests_extended_fields_and_cannot_spoof_sizes() {
+    let (base_url, _dir) = common::setup_app().await;
+    let client = reqwest::Client::new();
+    v2_create(&client, &base_url, "meta-vault", json!({})).await;
+
+    let extended_form = reqwest::multipart::Form::new()
+        .text("filename", "extended.txt")
+        .text(
+            "extended",
+            r#"{"ciphertext_size":"999","plaintext_size":"evil","extra":"kept"}"#,
+        )
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"12345".to_vec()).file_name("extended.txt"),
+        );
+    let uploaded: Value = v2_upload(&client, &base_url, "meta-vault", &[], extended_form)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let extended_path = uploaded["path"].as_str().unwrap().to_string();
+
+    let named_form = reqwest::multipart::Form::new()
+        .text("filename", "named.txt")
+        .text("ciphertext_size", "777")
+        .text("plaintext_size", "bad")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"123456".to_vec()).file_name("named.txt"),
+        );
+    let uploaded: Value = v2_upload(&client, &base_url, "meta-vault", &[], named_form)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let named_path = uploaded["path"].as_str().unwrap().to_string();
+
+    v2_unlock(&client, &base_url, "meta-vault").await;
+    let expected_len = 5u64;
+    let metadata_response = client
+        .get(format!("{base_url}/v2/inbox/meta-vault/metadata"))
+        .query(&[("path", &extended_path)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metadata_response.status(), StatusCode::OK);
+    let metadata: Value = metadata_response.json().await.unwrap();
+    assert_eq!(metadata["plaintext_size"], expected_len);
+    assert!(metadata["ciphertext_size"].as_u64().unwrap() > expected_len);
+    assert_eq!(metadata["extended"]["ciphertext_size"], "999");
+    assert_eq!(metadata["extended"]["plaintext_size"], "evil");
+    assert_eq!(metadata["extended"]["extra"], "kept");
+
+    let metadata: Value = client
+        .get(format!("{base_url}/v2/inbox/meta-vault/metadata"))
+        .query(&[("path", &named_path)])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(metadata["plaintext_size"], 6);
+    assert!(metadata["ciphertext_size"].as_u64().unwrap() > 6);
+    assert_eq!(metadata["extended"]["ciphertext_size"], "777");
+    assert_eq!(metadata["extended"]["plaintext_size"], "bad");
+}
+
+#[tokio::test]
+async fn v2_invalid_utf8_path_returns_structured_json_error() {
+    let (base_url, _dir) = common::setup_app().await;
+    let client = reqwest::Client::new();
+    for endpoint in ["config", "list", "raw/list"] {
+        let response = client
+            .get(format!("{base_url}/v2/inbox/%FF/{endpoint}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{endpoint}");
+        assert!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/json")),
+            "{endpoint} did not return JSON"
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_path", "{endpoint}");
+    }
 }

@@ -61,7 +61,13 @@ async fn main() {
     // Expired identities are discarded in the background, not only when a
     // later request happens to touch the same vault.
     let _reaper = api::spawn_expiry_reaper(state.clone(), Duration::from_secs(60));
-    let app = api::router(state);
+    let app = match api::try_router(state) {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("Invalid server configuration: {error}");
+            std::process::exit(2);
+        }
+    };
     let addr = format!("{}:{}", cli.host, cli.port)
         .parse::<std::net::SocketAddr>()
         .unwrap();

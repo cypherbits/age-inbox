@@ -60,8 +60,61 @@ fn add_if_missing(target: &mut Vec<HeaderName>, required: HeaderName) {
     }
 }
 
-fn cors_layer_from_env() -> Option<CorsLayer> {
-    let origins_raw = env_var("CORS_ALLOWED_ORIGINS")?;
+fn validate_cors_credentials(
+    allow_credentials: bool,
+    wildcard_origin: bool,
+    wildcard_methods: bool,
+    wildcard_headers: bool,
+    wildcard_expose: bool,
+) -> Result<(), String> {
+    if !allow_credentials {
+        return Ok(());
+    }
+    if wildcard_origin {
+        return Err(
+            "CORS_ALLOW_CREDENTIALS=true cannot be combined with CORS_ALLOWED_ORIGINS=*"
+                .to_string(),
+        );
+    }
+    if wildcard_methods {
+        return Err(
+            "CORS_ALLOW_CREDENTIALS=true cannot be combined with CORS_ALLOWED_METHODS=*"
+                .to_string(),
+        );
+    }
+    if wildcard_headers {
+        return Err(
+            "CORS_ALLOW_CREDENTIALS=true cannot be combined with CORS_ALLOWED_HEADERS=*"
+                .to_string(),
+        );
+    }
+    if wildcard_expose {
+        return Err(
+            "CORS_ALLOW_CREDENTIALS=true cannot be combined with CORS_EXPOSE_HEADERS=*".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn cors_layer_from_env() -> Result<Option<CorsLayer>, String> {
+    let Some(origins_raw) = env_var("CORS_ALLOWED_ORIGINS") else {
+        return Ok(None);
+    };
+    let methods_raw = env_var("CORS_ALLOWED_METHODS");
+    let headers_raw = env_var("CORS_ALLOWED_HEADERS");
+    let expose_raw = env_var("CORS_EXPOSE_HEADERS");
+    let allow_credentials = env_var("CORS_ALLOW_CREDENTIALS")
+        .as_deref()
+        .is_some_and(parse_bool);
+
+    validate_cors_credentials(
+        allow_credentials,
+        origins_raw == "*",
+        methods_raw.as_deref() == Some("*"),
+        headers_raw.as_deref() == Some("*"),
+        expose_raw.as_deref() == Some("*"),
+    )?;
+
     let mut cors = CorsLayer::new();
 
     if origins_raw == "*" {
@@ -75,13 +128,13 @@ fn cors_layer_from_env() -> Option<CorsLayer> {
             tracing::warn!(
                 "CORS_ALLOWED_ORIGINS is set but contains no valid origins; CORS disabled"
             );
-            return None;
+            return Ok(None);
         }
 
         cors = cors.allow_origin(origins);
     }
 
-    if let Some(methods_raw) = env_var("CORS_ALLOWED_METHODS") {
+    if let Some(methods_raw) = methods_raw {
         if methods_raw == "*" {
             cors = cors.allow_methods(Any);
         } else {
@@ -95,7 +148,7 @@ fn cors_layer_from_env() -> Option<CorsLayer> {
         }
     }
 
-    if let Some(headers_raw) = env_var("CORS_ALLOWED_HEADERS") {
+    if let Some(headers_raw) = headers_raw {
         if headers_raw == "*" {
             cors = cors.allow_headers(Any);
         } else {
@@ -113,22 +166,24 @@ fn cors_layer_from_env() -> Option<CorsLayer> {
         }
     }
 
-    if let Some(expose_raw) = env_var("CORS_EXPOSE_HEADERS") {
-        let mut expose_headers = parse_csv(&expose_raw)
-            .filter_map(|header_name| HeaderName::from_str(header_name).ok())
-            .collect::<Vec<_>>();
-        add_if_missing(&mut expose_headers, header::CONTENT_DISPOSITION);
-        add_if_missing(&mut expose_headers, header::CONTENT_RANGE);
-        add_if_missing(&mut expose_headers, header::ACCEPT_RANGES);
-        if !expose_headers.is_empty() {
-            cors = cors.expose_headers(expose_headers);
+    if let Some(expose_raw) = expose_raw {
+        if expose_raw == "*" {
+            cors = cors.expose_headers(Any);
+        } else {
+            let mut expose_headers = parse_csv(&expose_raw)
+                .filter_map(|header_name| HeaderName::from_str(header_name).ok())
+                .collect::<Vec<_>>();
+            add_if_missing(&mut expose_headers, header::CONTENT_DISPOSITION);
+            add_if_missing(&mut expose_headers, header::CONTENT_RANGE);
+            add_if_missing(&mut expose_headers, header::ACCEPT_RANGES);
+            if !expose_headers.is_empty() {
+                cors = cors.expose_headers(expose_headers);
+            }
         }
     }
 
-    if let Some(credentials_raw) = env_var("CORS_ALLOW_CREDENTIALS") {
-        if parse_bool(&credentials_raw) {
-            cors = cors.allow_credentials(true);
-        }
+    if allow_credentials {
+        cors = cors.allow_credentials(true);
     }
 
     if let Some(max_age_raw) = env_var("CORS_MAX_AGE_SECS") {
@@ -137,7 +192,7 @@ fn cors_layer_from_env() -> Option<CorsLayer> {
         }
     }
 
-    Some(cors)
+    Ok(Some(cors))
 }
 
 async fn v2_not_found() -> ApiError {
@@ -197,23 +252,61 @@ fn versioned_routers() -> (Router<AppState>, Router<AppState>) {
 }
 
 /// Builds the router using `MAX_UPLOAD_SIZE_BYTES` from the environment.
+///
+/// Prefer [`try_router`] in long-running services so an invalid CORS
+/// configuration can be reported as a startup error instead of a panic.
 pub fn router(state: AppState) -> Router {
-    router_with_max_body_size(state, get_max_body_size())
+    try_router(state).unwrap_or_else(|error| panic!("invalid server configuration: {error}"))
+}
+
+/// Fallible router builder using `MAX_UPLOAD_SIZE_BYTES`.
+pub fn try_router(state: AppState) -> Result<Router, String> {
+    try_router_with_max_body_size(state, get_max_body_size())
 }
 
 /// Builds the router with an explicit body limit (useful for embedders and
 /// tests that exercise the 413 path).
+///
+/// Prefer [`try_router_with_max_body_size`] when configuration comes from
+/// untrusted environment variables.
 pub fn router_with_max_body_size(state: AppState, max_body_size: usize) -> Router {
+    try_router_with_max_body_size(state, max_body_size)
+        .unwrap_or_else(|error| panic!("invalid server configuration: {error}"))
+}
+
+/// Fallible router builder with an explicit body limit. Invalid CORS
+/// combinations (for example wildcard origins with credentials) return an
+/// error instead of panicking inside `tower-http`.
+pub fn try_router_with_max_body_size(
+    state: AppState,
+    max_body_size: usize,
+) -> Result<Router, String> {
+    let cors_layer = cors_layer_from_env()?;
     let (v1, v2) = versioned_routers();
     let router = v1
         .merge(v2)
         .layer(DefaultBodyLimit::max(max_body_size))
         .with_state(state);
 
-    if let Some(cors_layer) = cors_layer_from_env() {
+    if let Some(cors_layer) = cors_layer {
         tracing::info!("CORS enabled via environment variables");
-        router.layer(cors_layer)
+        Ok(router.layer(cors_layer))
     } else {
-        router
+        Ok(router)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cors_credentials;
+
+    #[test]
+    fn rejects_credentials_with_every_wildcard_dimension() {
+        assert!(validate_cors_credentials(true, true, false, false, false).is_err());
+        assert!(validate_cors_credentials(true, false, true, false, false).is_err());
+        assert!(validate_cors_credentials(true, false, false, true, false).is_err());
+        assert!(validate_cors_credentials(true, false, false, false, true).is_err());
+        assert!(validate_cors_credentials(true, false, false, false, false).is_ok());
+        assert!(validate_cors_credentials(false, true, true, true, true).is_ok());
     }
 }

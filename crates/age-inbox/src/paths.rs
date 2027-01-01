@@ -166,7 +166,20 @@ pub(crate) fn prepare_subdir(
                 }
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                std::fs::create_dir(&current).map_err(InboxError::Io)?;
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {
+                        // Another upload created this directory between the stat
+                        // and create_dir calls. Re-check that it is still a real
+                        // directory rather than a symlink or file.
+                        let metadata =
+                            std::fs::symlink_metadata(&current).map_err(InboxError::Io)?;
+                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                            return Err(InboxError::InvalidSubpath);
+                        }
+                    }
+                    Err(create_error) => return Err(InboxError::Io(create_error)),
+                }
             }
             Err(error) => return Err(InboxError::Io(error)),
         }

@@ -280,7 +280,7 @@ async fn v2_range_total_comes_from_payload_and_legacy_sidecar_without_size_works
         .await
         .unwrap();
     assert_eq!(metadata["plaintext_size"], 70_000);
-    assert_eq!(metadata["tag"], "from-0.11");
+    assert_eq!(metadata["extended"]["tag"], "from-0.11");
 
     let legacy_range = download(
         &client,

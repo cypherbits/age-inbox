@@ -126,6 +126,7 @@ Rules:
 - `filesize` in a sidecar is the **plaintext** byte count. Readers treat it as optional metadata;
   decryption and Range sizing never depend on it.
 - Extended metadata cannot replace reserved keys `filename`, `origin` or `filesize`.
+- The v2 HTTP metadata representation returns custom extended metadata inside a nested `extended` object; it is never flattened next to server-defined fields such as `plaintext_size` and `ciphertext_size`, which prevents duplicate or spoofed size keys. v1 preserves its legacy flattened shape.
 - Serialized plaintext metadata is limited to **256 KiB** on write and read. Exceeding the limit
   is an error.
 

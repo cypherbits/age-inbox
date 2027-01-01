@@ -4,6 +4,8 @@ WORKDIR /usr/src/app
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# Contract tests read this file during `cargo test`.
+COPY docs ./docs
 
 RUN cargo test --workspace --all-features --locked \
     && cargo build --release --locked --bin age-inbox-server

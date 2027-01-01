@@ -1,3 +1,4 @@
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -10,7 +11,7 @@ use super::error::{ApiError, V1Error};
 use super::list::session_failure_to_error;
 use super::state::AppState;
 use super::types::{FileMetadata, MetadataResV2};
-use super::util::{load_vault, run_blocking};
+use super::util::{load_vault, map_path_rejection, run_blocking};
 
 async fn metadata_service(
     state: &AppState,
@@ -63,12 +64,13 @@ pub async fn metadata_v1(
 
 pub async fn metadata_v2(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    vault_path: Result<Path<String>, PathRejection>,
     query: Result<
         axum::extract::Query<super::types::FileQuery>,
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Result<Json<MetadataResV2>, ApiError> {
+    let Path(name) = vault_path.map_err(map_path_rejection)?;
     let query = query.map_err(|rejection| {
         ApiError::new(
             StatusCode::BAD_REQUEST,

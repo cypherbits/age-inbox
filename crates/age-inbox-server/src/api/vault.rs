@@ -1,4 +1,4 @@
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -16,7 +16,7 @@ use super::state::{AppState, UnlockedVault};
 use super::types::{
     CreateInboxPermissionsReq, CreateInboxReq, CreateInboxRes, GenericRes, SessionResV2, UnlockReq,
 };
-use super::util::{load_vault, map_json_rejection, run_blocking};
+use super::util::{load_vault, map_json_rejection, map_path_rejection, run_blocking};
 
 #[derive(Serialize)]
 pub struct VaultConfigRes {
@@ -122,8 +122,9 @@ pub async fn config_v1(
 
 pub async fn config_v2(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<VaultConfigRes>, ApiError> {
+    let Path(name) = path.map_err(map_path_rejection)?;
     config_service(&state, &name).await.map(Json)
 }
 
@@ -212,9 +213,13 @@ pub async fn unlock_v1(
 
 pub async fn unlock_v2(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     payload: Result<Json<UnlockReq>, JsonRejection>,
 ) -> Response {
+    let Path(name) = match path {
+        Ok(path) => path,
+        Err(rejection) => return map_path_rejection(rejection).into_response(),
+    };
     let Json(payload) = match payload {
         Ok(payload) => payload,
         Err(rejection) => return map_json_rejection(rejection).into_response(),
@@ -252,8 +257,9 @@ pub async fn lock_v1(
 
 pub async fn lock_v2(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<GenericRes>, ApiError> {
+    let Path(name) = path.map_err(map_path_rejection)?;
     lock_service(&state, &name).await?;
     Ok(Json(GenericRes {
         message: format!("Vault {name} locked"),

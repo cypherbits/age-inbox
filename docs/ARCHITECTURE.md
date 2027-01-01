@@ -141,7 +141,7 @@ domain state; identities are keyed by vault name and shared process-wide.
 
 | Module | Role |
 |---|---|
-| `mod.rs` | CORS env handling, v1 + v2 routers, JSON fallbacks for v2, body limit. |
+| `mod.rs` | CORS env validation and layer, v1 + v2 routers, JSON fallbacks for v2, body limit; `try_router*` returns configuration errors. |
 | `state.rs` | `AppState`, unlock map, stripe/semaphore helpers, expiry reaper. |
 | `error.rs` | `ApiError`, `V1Error`, `InboxError` mapping, response envelopes. |
 | `types.rs` | Request/response DTOs for both versions. |

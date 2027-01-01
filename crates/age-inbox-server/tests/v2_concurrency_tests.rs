@@ -167,3 +167,56 @@ fn payload_len(path: &str) -> usize {
     let _ = path;
     3 * 1024 * 1024 - 1
 }
+
+#[tokio::test]
+async fn concurrent_uploads_to_the_same_new_subfolder_all_succeed() {
+    let (base_url, _dir) = common::setup_app().await;
+    let client = reqwest::Client::new();
+    create_vault(&client, &base_url).await;
+    for round in 0..3 {
+        let subdir = format!("shared/round-{round}/nested");
+        let mut handles = Vec::new();
+        for index in 0..12u32 {
+            let client = client.clone();
+            let base_url = base_url.clone();
+            let subdir = subdir.clone();
+            handles.push(tokio::spawn(async move {
+                let response = client
+                    .post(format!("{base_url}/v2/inbox/concurrent-vault/upload"))
+                    .query(&[("path", subdir.as_str())])
+                    .multipart(
+                        Form::new()
+                            .text("filename", format!("same-folder-{index}.txt"))
+                            .part(
+                                "file",
+                                Part::bytes(format!("payload-{index}").into_bytes())
+                                    .file_name(format!("same-folder-{index}.txt")),
+                            ),
+                    )
+                    .send()
+                    .await
+                    .unwrap();
+                response.status()
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.await.unwrap(), StatusCode::OK);
+        }
+    }
+    let unlock = client
+        .post(format!("{base_url}/v2/inbox/concurrent-vault/unlock"))
+        .json(&json!({"password": "pw"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlock.status(), StatusCode::OK);
+    let listed: Value = client
+        .get(format!("{base_url}/v2/inbox/concurrent-vault/list"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 36);
+}
