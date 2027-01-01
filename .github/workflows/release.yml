@@ -24,6 +24,7 @@ jobs:
       packages: write # Needed to publish to GHCR
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      RUST_VERSION: "1.101.0"
 
     steps:
       - name: Checkout repository
@@ -31,6 +32,11 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref || github.ref }}
           fetch-depth: 0 # Needed for changelog generation and tags
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
 
       - name: Bump version and push tag
         if: ${{ github.event_name != 'workflow_dispatch' }}
@@ -145,6 +151,8 @@ jobs:
             age-inbox:release-${{ github.run_id }}
             ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            RUST_VERSION=${{ env.RUST_VERSION }}
           platforms: linux/amd64
           cache-from: type=gha
           cache-to: type=gha,mode=max

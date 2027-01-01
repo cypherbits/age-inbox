@@ -1,4 +1,5 @@
-FROM rust:1.94-trixie AS builder
+ARG RUST_VERSION=1.101.0
+FROM rust:${RUST_VERSION}-trixie AS builder
 
 WORKDIR /usr/src/app
 
