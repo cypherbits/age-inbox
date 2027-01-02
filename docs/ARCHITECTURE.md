@@ -140,10 +140,10 @@ resolved file, avoiding repeated root and size queries per entry.
   and decrypts only intersecting chunks; `206` carries exact Content-Length/Content-Range. If the
   client disconnects, the channel send fails, the blocking task stops and its stream permit is
   released.
-- **Raw payload and metadata download:** seeks the ciphertext file on disk and uses the same
-  RFC 9110 range decision. Raw responses hold the shared stream permit until the body completes,
-  fails or is dropped; uploads and decrypted downloads share the same limit. The v2 metadata
-  variant resolves the payload's adjacent `.meta.age` sidecar. Decrypted downloads parse and filter `Range` before calling `plaintext_len`, so ignored
+- **Raw payload and metadata download:** seeks the ciphertext file on disk, streams through a
+  16 KiB buffer and uses the same RFC 9110 range decision. Raw responses hold the shared stream
+  permit until the body completes, fails or is dropped; uploads and decrypted downloads share the
+  same limit. The v2 metadata variant resolves the payload's adjacent `.meta.age` sidecar. Decrypted downloads parse and filter `Range` before calling `plaintext_len`, so ignored
   headers do not read the final chunk. Decrypted read routes add `Cache-Control: no-store` through
   a route-scoped middleware.
 - **Range decisions** (shared): single `bytes=` range; suffix larger than a non-empty file selects

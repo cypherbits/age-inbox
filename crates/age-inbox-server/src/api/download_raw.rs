@@ -17,6 +17,8 @@ use super::state::AppState;
 use super::types::FileQuery;
 use super::util::{load_vault, map_path_rejection, required_query_path, run_blocking};
 
+const RAW_STREAM_BUFFER_BYTES: usize = 16 * 1024;
+
 fn raw_display_filename(relative_path: &str) -> String {
     relative_path
         .rsplit('/')
@@ -60,7 +62,8 @@ async fn raw_file_response(
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))?;
             let limited = file.take(length);
-            let stream = tokio_util::io::ReaderStream::new(limited);
+            let stream =
+                tokio_util::io::ReaderStream::with_capacity(limited, RAW_STREAM_BUFFER_BYTES);
             Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -78,7 +81,7 @@ async fn raw_file_response(
             let file = tokio::fs::File::open(path)
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))?;
-            let stream = tokio_util::io::ReaderStream::new(file);
+            let stream = tokio_util::io::ReaderStream::with_capacity(file, RAW_STREAM_BUFFER_BYTES);
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/octet-stream")
