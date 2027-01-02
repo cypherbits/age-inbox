@@ -83,8 +83,10 @@ pub struct AppState {
 }
 ```
 
-`AppState::new` creates defaults: 64 stripes, KDF concurrency 2, stream concurrency 16, one-hour
-unlock window. `AppState::with_unlock_duration` exists for tests. Only `unlocked_vaults` is mutable
+`AppState::new` creates defaults: 64 stripes, KDF concurrency 2, shared stream concurrency 64,
+one-hour unlock window. `AppState::with_stream_concurrency` sets the stream limit explicitly;
+the binary reads `MAX_CONCURRENT_STREAMS` once at startup and rejects zero, non-numeric or
+out-of-range values. `AppState::with_unlock_duration` exists for tests. Only `unlocked_vaults` is mutable
 domain state; identities are keyed by vault name and shared process-wide. Only server-mode vaults
 use this state; client-mode vaults have no server identity.
 
@@ -137,8 +139,9 @@ unlock checks, and only the normal listing may decrypt sidecars for metadata.
   client disconnects, the channel send fails, the blocking task stops and its stream permit is
   released.
 - **Raw payload and metadata download:** seeks the ciphertext file on disk and uses the same
-  RFC 9110 range decision. The v2 metadata variant resolves the payload's adjacent `.meta.age`
-  sidecar. Decrypted downloads parse and filter `Range` before calling `plaintext_len`, so ignored
+  RFC 9110 range decision. Raw responses hold the shared stream permit until the body completes,
+  fails or is dropped; uploads and decrypted downloads share the same limit. The v2 metadata
+  variant resolves the payload's adjacent `.meta.age` sidecar. Decrypted downloads parse and filter `Range` before calling `plaintext_len`, so ignored
   headers do not read the final chunk. Decrypted read routes add `Cache-Control: no-store` through
   a route-scoped middleware.
 - **Range decisions** (shared): single `bytes=` range; suffix larger than a non-empty file selects

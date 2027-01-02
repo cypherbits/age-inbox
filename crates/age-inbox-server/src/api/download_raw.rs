@@ -1,9 +1,11 @@
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::stream::{self, Stream, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::OwnedSemaphorePermit;
 
 use age_inbox::paths::is_valid_name;
 use age_inbox::storage::{ciphertext_size, resolve_payload, resolve_sidecar};
@@ -24,11 +26,25 @@ fn raw_display_filename(relative_path: &str) -> String {
         .to_string()
 }
 
+/// Wraps a download stream so its stream slot stays occupied until the body is
+/// fully transmitted, dropped, or fails.
+fn body_with_permit<S>(stream: S, permit: OwnedSemaphorePermit) -> Body
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    let stream = Box::pin(stream);
+    let stream = stream::unfold((stream, permit), |(mut stream, permit)| async move {
+        stream.next().await.map(|item| (item, (stream, permit)))
+    });
+    Body::from_stream(stream)
+}
+
 async fn raw_file_response(
     path: &std::path::Path,
     display_filename: &str,
     file_size: u64,
     headers: HeaderMap,
+    permit: OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
     let decision = evaluate_range(&headers, file_size);
     let disposition = content_disposition(display_filename);
@@ -55,7 +71,7 @@ async fn raw_file_response(
                     header::CONTENT_RANGE,
                     format!("bytes {start}-{end}/{file_size}"),
                 )
-                .body(Body::from_stream(stream))
+                .body(body_with_permit(stream, permit))
                 .map_err(|error| ApiError::internal(error.to_string()))
         }
         RangeDecision::Full => {
@@ -69,7 +85,7 @@ async fn raw_file_response(
                 .header(header::CONTENT_DISPOSITION, disposition)
                 .header(header::CONTENT_LENGTH, file_size.to_string())
                 .header(header::ACCEPT_RANGES, "bytes")
-                .body(Body::from_stream(stream))
+                .body(body_with_permit(stream, permit))
                 .map_err(|error| ApiError::internal(error.to_string()))
         }
     }
@@ -91,6 +107,7 @@ async fn download_raw_service(
     if !handle.config.permissions.allow_download {
         return Err(ApiError::permission_denied());
     }
+    let permit = state.acquire_stream_slot().await;
     let vault_dir = handle.dir;
     let relative = relative_path.to_string();
     let (path, file_size) = run_blocking(move || {
@@ -101,7 +118,7 @@ async fn download_raw_service(
     .await?;
 
     let display_filename = raw_display_filename(relative_path);
-    raw_file_response(&path, &display_filename, file_size, headers).await
+    raw_file_response(&path, &display_filename, file_size, headers, permit).await
 }
 
 async fn download_metadata_raw_service(
@@ -123,6 +140,7 @@ async fn download_metadata_raw_service(
     if !handle.config.permissions.allow_metadata {
         return Err(ApiError::permission_denied());
     }
+    let permit = state.acquire_stream_slot().await;
     let vault_dir = handle.dir;
     let relative = relative_path.to_string();
     let (sidecar, file_size, display_filename) = run_blocking(move || {
@@ -146,7 +164,7 @@ async fn download_metadata_raw_service(
     })
     .await?;
 
-    raw_file_response(&sidecar, &display_filename, file_size, headers).await
+    raw_file_response(&sidecar, &display_filename, file_size, headers, permit).await
 }
 
 fn parse_file_query(query: Result<Query<FileQuery>, QueryRejection>) -> Result<String, ApiError> {

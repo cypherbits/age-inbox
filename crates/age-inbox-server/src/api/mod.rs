@@ -24,7 +24,10 @@ use std::{env, str::FromStr, time::Duration};
 use tower_http::cors::{Any, CorsLayer};
 
 pub use error::{ApiError, V1Error};
-pub use state::{spawn_expiry_reaper, AppState, DEFAULT_UNLOCK_DURATION};
+pub use state::{
+    max_concurrent_streams_from_env, spawn_expiry_reaper, AppState, DEFAULT_STREAM_CONCURRENCY,
+    DEFAULT_UNLOCK_DURATION, MAX_CONCURRENT_STREAMS_ENV,
+};
 pub use types::{
     CreateInboxRes, EncryptedUploadResV2, FileMetadata, ListedFile, ListedFileV2, MetadataResV2,
     RawListedFile, RawListedFileV2, SessionResV2, UploadResV2,

@@ -155,7 +155,9 @@ controls/quotes/backslashes cannot break the header.
 
 This replaces the old fallback that buffered a full range/whole file in memory; a finite Range on
 a large file now uses bounded buffers. Raw download seeks the ciphertext file directly and uses the
-same range decision/header rules.
+same range decision/header rules. Uploads, decrypted downloads and raw payload/metadata downloads
+share the process-wide `MAX_CONCURRENT_STREAMS` limit (default 64); a raw response keeps its slot
+until the body finishes, fails or the client disconnects.
 
 All decrypted `/list`, `/metadata` and `/download` responses in both API versions carry
 `Cache-Control: no-store`, including error responses. Raw endpoints do not add that header.

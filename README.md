@@ -167,6 +167,7 @@ curl -sS -X POST "http://localhost:3000/v2/inbox/$VAULT/lock"
 | `CORS_ALLOW_CREDENTIALS` | `false` | `true/false`, `1/0`, `yes/no`, `on/off`. |
 | `CORS_MAX_AGE_SECS` | unset | Preflight cache seconds. |
 | `MAX_UPLOAD_SIZE_BYTES` | `1073741824` (1 GiB) | Router request body limit; overflow returns 413. |
+| `MAX_CONCURRENT_STREAMS` | `64` | Shared limit for active uploads and raw or decrypted downloads. Must be a positive integer; invalid values fail startup. |
 | `RUST_LOG` | `info` | `tracing` filter. |
 
 Uploads also enforce 64 KiB per non-file multipart field, 1024 non-file fields, 512 KiB of

@@ -59,7 +59,20 @@ async fn main() {
     let vaults_dir = cli.vaults_dir;
     tokio::fs::create_dir_all(&vaults_dir).await.unwrap();
 
-    let state = AppState::new(vaults_dir);
+    let max_concurrent_streams = match api::max_concurrent_streams_from_env() {
+        Ok(limit) => limit,
+        Err(error) => {
+            eprintln!("Invalid server configuration: {error}");
+            std::process::exit(2);
+        }
+    };
+    let state = match AppState::with_stream_concurrency(vaults_dir, max_concurrent_streams) {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("Invalid server configuration: {error}");
+            std::process::exit(2);
+        }
+    };
     // Expired identities are discarded in the background, not only when a
     // later request happens to touch the same vault.
     let _reaper = api::spawn_expiry_reaper(state.clone(), Duration::from_secs(60));

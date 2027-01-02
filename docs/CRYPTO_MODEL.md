@@ -92,9 +92,11 @@ For ranges, `DecryptedFile` wraps a generic `Read + Seek` source in the `age` st
 
 Go's `age` exposes the same capability as `DecryptReaderAt` over an `io.ReaderAt`; Rust uses a
 cursor-based `Read + Seek` stream. For one server response the semantics are equivalent.
-The HTTPS layer holds one stream concurrency permit across sidecar decryption, opening, sizing and
-the streaming worker, and wraps the synchronous reader into a bounded channel on that worker for
-backpressure. A client disconnect is observed on the next channel send (within one chunk), at
+The HTTPS layer holds one shared stream concurrency permit across sidecar decryption, opening,
+sizing and the streaming worker, and wraps the synchronous reader into a bounded channel on that
+worker for backpressure. Uploads, decrypted downloads and raw payload/metadata downloads share the
+`MAX_CONCURRENT_STREAMS` limit (default 64); a raw response keeps its permit until the body finishes
+or is dropped. A client disconnect is observed on the next channel send (within one chunk), at
 which point the worker stops and releases its permit; it does not interrupt a chunk already
 being decrypted.
 
