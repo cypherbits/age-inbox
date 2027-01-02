@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use age_inbox::paths::is_valid_name;
-use age_inbox::storage::{ciphertext_size, resolve_payload};
+use age_inbox::storage::{ciphertext_size, resolve_payload, resolve_sidecar};
 
 use super::error::{ApiError, V1Error};
 use super::http_range::{evaluate_range, RangeDecision};
@@ -22,6 +22,57 @@ fn raw_display_filename(relative_path: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or("file.age")
         .to_string()
+}
+
+async fn raw_file_response(
+    path: &std::path::Path,
+    display_filename: &str,
+    file_size: u64,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let decision = evaluate_range(&headers, file_size);
+    let disposition = content_disposition(display_filename);
+
+    match decision {
+        RangeDecision::Unsatisfiable => Err(ApiError::range_not_satisfiable(file_size)),
+        RangeDecision::Partial { start, end } => {
+            let length = end - start + 1;
+            let mut file = tokio::fs::File::open(path)
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            file.seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            let limited = file.take(length);
+            let stream = tokio_util::io::ReaderStream::new(limited);
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_DISPOSITION, disposition)
+                .header(header::CONTENT_LENGTH, length.to_string())
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{file_size}"),
+                )
+                .body(Body::from_stream(stream))
+                .map_err(|error| ApiError::internal(error.to_string()))
+        }
+        RangeDecision::Full => {
+            let file = tokio::fs::File::open(path)
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            let stream = tokio_util::io::ReaderStream::new(file);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_DISPOSITION, disposition)
+                .header(header::CONTENT_LENGTH, file_size.to_string())
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::from_stream(stream))
+                .map_err(|error| ApiError::internal(error.to_string()))
+        }
+    }
 }
 
 async fn download_raw_service(
@@ -49,50 +100,64 @@ async fn download_raw_service(
     })
     .await?;
 
-    let decision = evaluate_range(&headers, file_size);
     let display_filename = raw_display_filename(relative_path);
-    let disposition = content_disposition(&display_filename);
+    raw_file_response(&path, &display_filename, file_size, headers).await
+}
 
-    match decision {
-        RangeDecision::Unsatisfiable => Err(ApiError::range_not_satisfiable(file_size)),
-        RangeDecision::Partial { start, end } => {
-            let length = end - start + 1;
-            let mut file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|error| ApiError::internal(error.to_string()))?;
-            file.seek(std::io::SeekFrom::Start(start))
-                .await
-                .map_err(|error| ApiError::internal(error.to_string()))?;
-            let limited = file.take(length);
-            let stream = tokio_util::io::ReaderStream::new(limited);
-            Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .header(header::CONTENT_DISPOSITION, disposition)
-                .header(header::CONTENT_LENGTH, length.to_string())
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(
-                    header::CONTENT_RANGE,
-                    format!("bytes {start}-{end}/{file_size}"),
-                )
-                .body(Body::from_stream(stream))
-                .map_err(|error| ApiError::internal(error.to_string()))
-        }
-        RangeDecision::Full => {
-            let file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|error| ApiError::internal(error.to_string()))?;
-            let stream = tokio_util::io::ReaderStream::new(file);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .header(header::CONTENT_DISPOSITION, disposition)
-                .header(header::CONTENT_LENGTH, file_size.to_string())
-                .header(header::ACCEPT_RANGES, "bytes")
-                .body(Body::from_stream(stream))
-                .map_err(|error| ApiError::internal(error.to_string()))
-        }
+async fn download_metadata_raw_service(
+    state: &AppState,
+    name: &str,
+    relative_path: &str,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !is_valid_name(name) {
+        return Err(ApiError::invalid_name());
     }
+    if relative_path.is_empty() {
+        return Err(ApiError::invalid_path("Invalid name or path"));
+    }
+    let handle = load_vault(state, name).await?;
+    if !handle.config.permissions.allow_download {
+        return Err(ApiError::permission_denied());
+    }
+    if !handle.config.permissions.allow_metadata {
+        return Err(ApiError::permission_denied());
+    }
+    let vault_dir = handle.dir;
+    let relative = relative_path.to_string();
+    let (sidecar, file_size, display_filename) = run_blocking(move || {
+        let payload = resolve_payload(&vault_dir, &relative).map_err(ApiError::from)?;
+        let sidecar = resolve_sidecar(&vault_dir, &payload)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "metadata_not_found",
+                    "Metadata sidecar not found",
+                )
+            })?;
+        let size = ciphertext_size(&sidecar).map_err(ApiError::from)?;
+        let display_filename = sidecar
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file.meta.age")
+            .to_string();
+        Ok((sidecar, size, display_filename))
+    })
+    .await?;
+
+    raw_file_response(&sidecar, &display_filename, file_size, headers).await
+}
+
+fn parse_file_query(query: Result<Query<FileQuery>, QueryRejection>) -> Result<String, ApiError> {
+    let Query(query) = query.map_err(|rejection| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            rejection.body_text(),
+        )
+    })?;
+    required_query_path(query.path)
 }
 
 pub async fn download_raw_v1(
@@ -116,22 +181,31 @@ pub async fn download_raw_v2(
         Ok(path) => path,
         Err(rejection) => return map_path_rejection(rejection).into_response(),
     };
-    let Query(query) = match query {
-        Ok(query) => query,
-        Err(rejection) => {
-            return ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_query",
-                rejection.body_text(),
-            )
-            .into_response()
-        }
-    };
-    let path = match required_query_path(query.path) {
+    let path = match parse_file_query(query) {
         Ok(path) => path,
         Err(error) => return error.into_response(),
     };
     match download_raw_service(&state, &name, &path, headers).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+pub async fn download_metadata_raw_v2(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<FileQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let Path(name) = match path {
+        Ok(path) => path,
+        Err(rejection) => return map_path_rejection(rejection).into_response(),
+    };
+    let path = match parse_file_query(query) {
+        Ok(path) => path,
+        Err(error) => return error.into_response(),
+    };
+    match download_metadata_raw_service(&state, &name, &path, headers).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }

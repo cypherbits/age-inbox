@@ -117,7 +117,9 @@ domain state; identities are keyed by vault name and shared process-wide.
   and decrypts only intersecting chunks; `206` carries exact Content-Length/Content-Range. If the
   client disconnects, the channel send fails, the blocking task stops and its stream permit is
   released.
-- **Raw download:** seeks the ciphertext file on disk and uses the same RFC 9110 range decision.
+- **Raw payload and metadata download:** seeks the ciphertext file on disk and uses the same
+  RFC 9110 range decision. The v2 metadata variant resolves the payload's adjacent `.meta.age`
+  sidecar. Decrypted read routes add `Cache-Control: no-store` through a route-scoped middleware.
 - **Range decisions** (shared): single `bytes=` range; suffix larger than a non-empty file selects
   the whole representation; valid-but-unsatisfiable returns 416 with `Content-Range: bytes */N`;
   zero-length plaintext ignores ranges and returns 200 empty; unknown units, multiple ranges,
@@ -150,7 +152,7 @@ domain state; identities are keyed by vault name and shared process-wide.
 | `list.rs` | unlocked and raw listing, session error helper. |
 | `metadata.rs` | decrypted metadata v1/v2 DTO mapping. |
 | `download.rs` | decrypted full/range streaming and metadata hiding. |
-| `download_raw.rs` | ciphertext full/range streaming. |
+| `download_raw.rs` | ciphertext payload and metadata sidecar full/range streaming. |
 | `delete.rs` | owner (unlock-aware) and raw deletion. |
 | `http_range.rs` | RFC 9110 single-range decision parser. |
 | `response.rs` | RFC 6266 Content-Disposition, basename/content-type helpers. |

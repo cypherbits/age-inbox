@@ -1,7 +1,7 @@
 openapi: 3.1.1
 info:
   title: Age Inbox API
-  version: 2.0.0
+  version: 2.1.0
   summary: Password-protected age-encrypted drop-off inboxes
   description: |
     Age Inbox stores age-encrypted payloads (`.age`) and encrypted JSON metadata sidecars
@@ -18,6 +18,12 @@ info:
       `path` for nested paths, stable error codes in `{"error":{"code","message"}}`,
       unambiguous `ciphertext_size` / `plaintext_size` fields and JSON `416` errors. Both
       versions share the same vault data, process-wide unlock state and permissions.
+
+    ## Response caching
+
+    Decrypted reads (`/list`, `/metadata` and `/download` in both API versions) return
+    `Cache-Control: no-store` on every response, including errors. Raw endpoints stream
+    ciphertext and do not add that header.
 
     ## Unlock model
 
@@ -343,6 +349,9 @@ paths:
       responses:
         '200':
           description: Payload list where `size` is ciphertext size on disk.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
           content:
             application/json:
               schema:
@@ -394,6 +403,8 @@ paths:
         '200':
           description: Full decrypted payload stream.
           headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
             Content-Disposition:
               $ref: '#/components/headers/ContentDisposition'
             Accept-Ranges:
@@ -406,6 +417,8 @@ paths:
         '206':
           description: Partial decrypted content.
           headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
             Content-Range:
               $ref: '#/components/headers/ContentRangePlaintext'
             Content-Length:
@@ -469,6 +482,9 @@ paths:
       responses:
         '200':
           description: Decrypted metadata; `filesize` is ciphertext size in this legacy response.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
           content:
             application/json:
               schema:
@@ -920,6 +936,9 @@ paths:
       responses:
         '200':
           description: List of payloads with ciphertext sizes.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
           content:
             application/json:
               schema:
@@ -977,6 +996,8 @@ paths:
         '200':
           description: Full decrypted payload stream.
           headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
             Content-Disposition:
               $ref: '#/components/headers/ContentDisposition'
             Accept-Ranges:
@@ -989,6 +1010,8 @@ paths:
         '206':
           description: Partial decrypted content.
           headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
             Content-Range:
               $ref: '#/components/headers/ContentRangePlaintext'
             Content-Length:
@@ -1048,6 +1071,9 @@ paths:
       responses:
         '200':
           description: Decrypted metadata.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
           content:
             application/json:
               schema:
@@ -1222,6 +1248,69 @@ paths:
           $ref: '#/components/responses/RangeNotSatisfiableV2'
         '500':
           $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/raw/metadata:
+    get:
+      operationId: downloadFileMetadataRawV2
+      tags: [Raw]
+      summary: Download encrypted metadata sidecar without unlock
+      description: Requires `allow_download` and `allow_metadata`; no unlock is required. `path` identifies a payload `.age`; the adjacent `.meta.age` sidecar is streamed unchanged. Range offsets and totals refer to ciphertext bytes of the sidecar on disk. Same RFC 9110 single-range decisions as raw payload download; 416 uses the JSON error envelope with the `Content-Range` header set to `bytes */N`.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/FilePathQuery'
+        - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: Encrypted metadata sidecar bytes.
+          headers:
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial metadata sidecar ciphertext.
+          headers:
+            Content-Range:
+              $ref: '#/components/headers/ContentRangeCiphertext'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            Accept-Ranges:
+              $ref: '#/components/headers/AcceptRanges'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid query/path or not a payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Download or metadata disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault, config, payload or metadata sidecar missing (`metadata_not_found` for a missing sidecar).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '416':
+          $ref: '#/components/responses/RangeNotSatisfiableV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
   /v2/inbox/{name}/raw/delete:
     delete:
       operationId: deleteFileRawV2
@@ -1312,6 +1401,11 @@ components:
       description: Inclusive ciphertext byte range and ciphertext total, for example `bytes 0-1023/35120`.
       schema:
         type: string
+    CacheControlNoStore:
+      description: Always `no-store` on decrypted read responses, including errors.
+      schema:
+        type: string
+        enum: [no-store]
   responses:
     InternalErrorV1:
       description: Storage, crypto or configuration failure using the legacy error envelope.

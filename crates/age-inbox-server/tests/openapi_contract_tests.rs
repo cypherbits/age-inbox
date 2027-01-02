@@ -86,7 +86,7 @@ fn router_routes() -> HashSet<(String, String)> {
 fn openapi_paths_methods_and_refs_match_the_router_contract() {
     let root = spec();
     assert_eq!(root["openapi"], "3.1.1");
-    assert_eq!(root["info"]["version"], "2.0.0");
+    assert_eq!(root["info"]["version"], "2.1.0");
 
     let mut refs = Vec::new();
     collect_refs(&root, &mut refs);
@@ -138,6 +138,7 @@ fn openapi_paths_methods_and_refs_match_the_router_contract() {
         "deleteFileV2",
         "listFilesRawV2",
         "downloadFileRawV2",
+        "downloadFileMetadataRawV2",
         "deleteFileRawV2",
     ]
     .into_iter()
@@ -200,6 +201,7 @@ fn openapi_paths_methods_and_refs_match_the_router_contract() {
                         | "getFileMetadataV2"
                         | "deleteFileV2"
                         | "downloadFileRawV2"
+                        | "downloadFileMetadataRawV2"
                         | "deleteFileRawV2"
                 );
                 if file_operation {

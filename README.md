@@ -29,7 +29,7 @@ password is used to re-derive its identity. Files and uploads are streamed with 
 - [docs/CRYPTO_MODEL.md](docs/CRYPTO_MODEL.md) — derivation parameters, streaming and partial-read authentication.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — HTTP behavior, global unlock, upload, Range and size semantics.
 - [docs/API.md](docs/API.md) — endpoint summary and v1/v2 differences.
-- [docs/openapi.yaml](docs/openapi.yaml) — machine-readable **OpenAPI 3.1.1** contract (`info.version` 2.0.0).
+- [docs/openapi.yaml](docs/openapi.yaml) — machine-readable **OpenAPI 3.1.1** contract (`info.version` 2.1.0).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — workspace layout, state, request lifecycle and tests.
 - [crates/age-inbox/API.md](crates/age-inbox/API.md) — reusable synchronous Rust library API.
 
@@ -104,13 +104,17 @@ the same process over the same vaults.
 | DELETE | `/v2/inbox/{name}/delete?path=...` | Yes | `allow_delete` |
 | GET | `/v2/inbox/{name}/raw/list` | No | `allow_list` |
 | GET | `/v2/inbox/{name}/raw/download?path=...` | No | `allow_download` |
+| GET | `/v2/inbox/{name}/raw/metadata?path=...` | No | `allow_download`, `allow_metadata` |
 | DELETE | `/v2/inbox/{name}/raw/delete?path=...` | No | `allow_delete` |
 
 V2 errors are `{"error":{"code":"vault_locked","message":"Vault is locked"}}`. Decrypted and raw
 downloads support RFC 9110 single byte ranges. Decrypted Range totals are authenticated from the
 age payload (not sidecar `filesize`); the final chunk and only intersecting chunks are decrypted,
-and the response is streamed with bounded buffers. Legacy v1 routes keep `size`/`filesize` as
-ciphertext bytes and the old error envelope; v2 uses `ciphertext_size`/`plaintext_size`.
+and the response is streamed with bounded buffers. Decrypted `list`, `metadata` and `download`
+responses in both API versions include `Cache-Control: no-store`, including errors. The v2 raw
+metadata download returns the adjacent `.meta.age` sidecar bytes for a payload path without
+unlocking. Legacy v1 routes keep `size`/`filesize` as ciphertext bytes and the old error envelope;
+v2 uses `ciphertext_size`/`plaintext_size`.
 
 Example:
 

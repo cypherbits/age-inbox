@@ -38,6 +38,7 @@ networks and secure the host/filesystem.
 | Delete payload | `allow_delete` | **Yes** | `DELETE /v2/inbox/{name}/delete?path=` | `/inbox/{name}/delete/{path}` |
 | Raw list | `allow_list` | No | `GET /v2/inbox/{name}/raw/list` | `/inbox/{name}/raw/list` |
 | Raw download | `allow_download` | No | `GET /v2/inbox/{name}/raw/download?path=` | `/inbox/{name}/raw/download/{path}` |
+| Raw metadata download | `allow_download` and `allow_metadata` | No | `GET /v2/inbox/{name}/raw/metadata?path=` | — (v2 only) |
 | Raw delete | `allow_delete` | No | `DELETE /v2/inbox/{name}/raw/delete?path=` | `/inbox/{name}/raw/delete/{path}` |
 
 Vault names are single portable components; relative paths use `/` and reject empty/`.`/`..`/hidden
@@ -115,6 +116,18 @@ controls/quotes/backslashes cannot break the header.
 This replaces the old fallback that buffered a full range/whole file in memory; a finite Range on
 a large file now uses bounded buffers. Raw download seeks the ciphertext file directly and uses the
 same range decision/header rules.
+
+All decrypted `/list`, `/metadata` and `/download` responses in both API versions carry
+`Cache-Control: no-store`, including error responses. Raw endpoints do not add that header.
+
+### 5.2 Raw metadata download (v2)
+
+`GET /v2/inbox/{name}/raw/metadata?path=...` accepts a payload path (`.age`, not `.meta.age`) and
+streams the adjacent encrypted `.meta.age` sidecar unchanged. It requires both `allow_download`
+and `allow_metadata`, needs no unlock, uses the same RFC 9110 single-range decisions as raw
+payload download, and measures ranges over sidecar ciphertext bytes. A missing payload returns
+`404 file_not_found`; a missing sidecar returns `404 metadata_not_found`; direct `.meta.age`
+paths are rejected with `400 invalid_path`.
 
 ## 6. Errors
 

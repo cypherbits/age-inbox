@@ -6,7 +6,7 @@ to the OpenAPI document. Behavioral details and flows are in [`PROTOCOL.md`](PRO
 
 ## Versions
 
-`info.version` is the HTTP contract version (`2.0.0` and later), independent from Cargo package
+`info.version` is the HTTP contract version (`2.1.0` and later), independent from Cargo package
 versions.
 
 - **v2 (`/v2/inbox...`)** — recommended for new clients: structured errors, query `path` parameter
@@ -34,6 +34,7 @@ closed for everyone by `lock`, and is lost on server restart.
 | DELETE | `/v2/inbox/{name}/delete?path=...` | `allow_delete` | Yes |
 | GET | `/v2/inbox/{name}/raw/list` | `allow_list` | No |
 | GET | `/v2/inbox/{name}/raw/download?path=...` | `allow_download` | No |
+| GET | `/v2/inbox/{name}/raw/metadata?path=...` | `allow_download` and `allow_metadata` | No |
 | DELETE | `/v2/inbox/{name}/raw/delete?path=...` | `allow_delete` | No |
 
 Uploads accept one multipart `file` part plus optional `filename`, `origin`, `extended` JSON and
@@ -49,6 +50,11 @@ single-range semantics documented in the OpenAPI description and `PROTOCOL.md`. 
 Range total comes from the authenticated age payload, not sidecar `filesize`; plaintext length
 lookup authenticates the final chunk and only intersecting chunks are decrypted. On `416` v2 sends
 the JSON error envelope and `Content-Range: bytes */N`.
+
+Decrypted `list`, `metadata` and `download` responses in both API versions include
+`Cache-Control: no-store`, including errors. Raw endpoints stream ciphertext without that header.
+`/v2/inbox/{name}/raw/metadata?path=...` accepts a payload path and returns the adjacent encrypted
+`.meta.age` sidecar unchanged, with the same range behavior over sidecar ciphertext.
 
 ## v1 differences
 

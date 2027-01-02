@@ -13,8 +13,10 @@ mod util;
 pub mod vault;
 
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, Request},
     http::{header, HeaderName, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::Response,
     routing::{delete, get, post},
     Router,
 };
@@ -207,6 +209,14 @@ async fn v2_method_not_allowed() -> ApiError {
     )
 }
 
+async fn no_store(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 fn versioned_routers() -> (Router<AppState>, Router<AppState>) {
     let v1 = Router::new()
         .route("/inbox", post(vault::create_v1))
@@ -215,9 +225,18 @@ fn versioned_routers() -> (Router<AppState>, Router<AppState>) {
         .route("/inbox/{name}/upload/{*path}", post(upload::upload_path_v1))
         .route("/inbox/{name}/unlock", post(vault::unlock_v1))
         .route("/inbox/{name}/lock", post(vault::lock_v1))
-        .route("/inbox/{name}/list", get(list::list_v1))
-        .route("/inbox/{name}/download/{*path}", get(download::download_v1))
-        .route("/inbox/{name}/metadata/{*path}", get(metadata::metadata_v1))
+        .route(
+            "/inbox/{name}/list",
+            get(list::list_v1).layer(middleware::from_fn(no_store)),
+        )
+        .route(
+            "/inbox/{name}/download/{*path}",
+            get(download::download_v1).layer(middleware::from_fn(no_store)),
+        )
+        .route(
+            "/inbox/{name}/metadata/{*path}",
+            get(metadata::metadata_v1).layer(middleware::from_fn(no_store)),
+        )
         .route("/inbox/{name}/delete/{*path}", delete(delete::delete_v1))
         .route("/inbox/{name}/raw/list", get(list::raw_list_v1))
         .route(
@@ -237,14 +256,27 @@ fn versioned_routers() -> (Router<AppState>, Router<AppState>) {
         .route("/inbox/{name}/upload", post(upload::upload_v2))
         .route("/inbox/{name}/unlock", post(vault::unlock_v2))
         .route("/inbox/{name}/lock", post(vault::lock_v2))
-        .route("/inbox/{name}/list", get(list::list_v2))
-        .route("/inbox/{name}/download", get(download::download_v2))
-        .route("/inbox/{name}/metadata", get(metadata::metadata_v2))
+        .route(
+            "/inbox/{name}/list",
+            get(list::list_v2).layer(middleware::from_fn(no_store)),
+        )
+        .route(
+            "/inbox/{name}/download",
+            get(download::download_v2).layer(middleware::from_fn(no_store)),
+        )
+        .route(
+            "/inbox/{name}/metadata",
+            get(metadata::metadata_v2).layer(middleware::from_fn(no_store)),
+        )
         .route("/inbox/{name}/delete", delete(delete::delete_v2))
         .route("/inbox/{name}/raw/list", get(list::raw_list_v2))
         .route(
             "/inbox/{name}/raw/download",
             get(download_raw::download_raw_v2),
+        )
+        .route(
+            "/inbox/{name}/raw/metadata",
+            get(download_raw::download_metadata_raw_v2),
         )
         .route("/inbox/{name}/raw/delete", delete(delete::delete_raw_v2))
         .fallback(v2_not_found)
