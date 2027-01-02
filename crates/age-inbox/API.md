@@ -99,6 +99,15 @@ pub fn metadata_sidecar_for(path: &Path) -> Option<PathBuf>;
 pub fn resolve_vault_dir(vaults_dir: &Path, name: &str) -> Result<PathBuf, InboxError>;
 pub fn resolve_existing_file(vault_dir: &Path, relative_path: &str) -> Result<PathBuf, InboxError>;
 
+pub struct VaultRoot { /* canonical validated vault directory */ }
+pub struct ResolvedPayload { pub path: PathBuf, pub ciphertext_size: u64 }
+impl VaultRoot {
+    pub fn open(vault_dir: &Path) -> Result<Self, InboxError>;
+    pub fn list_payloads(&self) -> Result<Vec<String>, InboxError>;
+    pub fn resolve_payload(&self, relative_path: &str) -> Result<ResolvedPayload, InboxError>;
+    pub fn resolve_sidecar(&self, payload_path: &Path) -> Result<Option<PathBuf>, InboxError>;
+}
+
 pub fn list_payloads(vault_dir: &Path) -> Result<Vec<String>, InboxError>;
 pub fn resolve_payload(vault_dir: &Path, relative_path: &str) -> Result<PathBuf, InboxError>;
 pub fn resolve_sidecar(vault_dir: &Path, payload_path: &Path) -> Result<Option<PathBuf>, InboxError>;
@@ -109,7 +118,9 @@ pub fn ciphertext_size(payload_path: &Path) -> Result<u64, InboxError>;
 Names/segments use portable Windows+Unix rules; relative paths reject hidden segments starting
 with `.` because listings skip dotfiles. Existing paths and sidecars are canonicalized inside the
 vault root; symlinks are rejected. Sidecar naming strips exactly one final `.age` suffix.
-`delete_payload` accepts only payload names and removes the adjacent sidecar.
+`delete_payload` accepts only payload names and removes the adjacent sidecar. `VaultRoot` validates
+and canonicalizes the root once for multi-entry operations; `resolve_payload` returns the ciphertext
+size observed while checking that the resolved target is a regular file.
 
 ## `metadata` (`storage-json`)
 

@@ -3,7 +3,9 @@ use age_inbox::config::VaultPermissions;
 use age_inbox::crypto::derive_keys;
 use age_inbox::error::InboxError;
 use age_inbox::paths::{is_valid_name, is_valid_subpath, metadata_sidecar_for};
-use age_inbox::storage::{delete_payload, list_payloads, resolve_payload, resolve_sidecar};
+use age_inbox::storage::{
+    delete_payload, list_payloads, resolve_payload, resolve_sidecar, VaultRoot,
+};
 use age_inbox::vault::{create_vault, publish_upload};
 use std::io::Cursor;
 
@@ -91,6 +93,22 @@ fn storage_lists_only_payloads_and_deletes_payload_with_sidecar() {
     let payload = resolve_payload(&vault_dir, &published.relative_path).unwrap();
     let sidecar = resolve_sidecar(&vault_dir, &payload).unwrap().unwrap();
     assert!(sidecar.exists());
+
+    let root = VaultRoot::open(&vault_dir).unwrap();
+    assert_eq!(
+        root.list_payloads().unwrap(),
+        vec![published.relative_path.clone()]
+    );
+    let resolved = root.resolve_payload(&published.relative_path).unwrap();
+    assert_eq!(resolved.path, payload);
+    assert_eq!(
+        resolved.ciphertext_size,
+        std::fs::metadata(&payload).unwrap().len()
+    );
+    assert_eq!(
+        root.resolve_sidecar(&resolved.path).unwrap(),
+        Some(sidecar.clone())
+    );
     assert!(matches!(
         resolve_payload(&vault_dir, "nested/drop-x.meta.age"),
         Err(InboxError::InvalidPayloadPath)

@@ -6,7 +6,7 @@ use axum::Json;
 use age_inbox::config::VaultMode;
 use age_inbox::metadata::decrypt_metadata_file;
 use age_inbox::paths::is_valid_name;
-use age_inbox::storage::{ciphertext_size, list_payloads, resolve_payload, resolve_sidecar};
+use age_inbox::storage::VaultRoot;
 
 use super::error::{ApiError, V1Error};
 use super::response::basename_from_metadata;
@@ -39,10 +39,11 @@ fn collect_entries(
     operation: &str,
     identity: Option<&age::x25519::Identity>,
 ) -> Result<Vec<FileEntry>, ApiError> {
-    let payloads = list_payloads(vault_dir).map_err(ApiError::from)?;
+    let root = VaultRoot::open(vault_dir).map_err(ApiError::from)?;
+    let payloads = root.list_payloads().map_err(ApiError::from)?;
     let mut entries = Vec::with_capacity(payloads.len());
     for relative_path in payloads {
-        let payload = match resolve_payload(vault_dir, &relative_path) {
+        let payload = match root.resolve_payload(&relative_path) {
             Ok(path) => path,
             Err(
                 error @ (age_inbox::InboxError::FileNotFound
@@ -54,7 +55,7 @@ fn collect_entries(
             }
             Err(error) => return Err(ApiError::from(error)),
         };
-        let sidecar = match resolve_sidecar(vault_dir, &payload) {
+        let sidecar = match root.resolve_sidecar(&payload.path) {
             Ok(Some(path)) => path,
             Ok(None) => {
                 tracing::warn!(vault = %vault_name, file = %relative_path, "Metadata sidecar missing; skipping {operation} list entry");
@@ -83,12 +84,11 @@ fn collect_entries(
         } else {
             (None, None)
         };
-        let size = ciphertext_size(&payload).map_err(ApiError::from)?;
         entries.push(FileEntry {
             path: relative_path,
             filename,
             origin,
-            ciphertext_size: size,
+            ciphertext_size: payload.ciphertext_size,
         });
     }
     Ok(entries)

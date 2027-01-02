@@ -114,7 +114,16 @@ pub fn resolve_existing_file(vault_dir: &Path, relative_path: &str) -> Result<Pa
         return Err(InboxError::InvalidSubpath);
     }
     let root = canonical_vault_dir(vault_dir)?;
-    let mut current = root.clone();
+    resolve_existing_file_in_root(&root, relative_path).map(|(path, _)| path)
+}
+
+/// Resolves a file using an already validated canonical root. The relative path
+/// must have passed `is_valid_subpath`.
+pub(crate) fn resolve_existing_file_in_root(
+    root: &Path,
+    relative_path: &str,
+) -> Result<(PathBuf, u64), InboxError> {
+    let mut current = root.to_path_buf();
     let mut segments = relative_path.split('/').peekable();
     while let Some(segment) = segments.next() {
         current.push(segment);
@@ -133,16 +142,40 @@ pub fn resolve_existing_file(vault_dir: &Path, relative_path: &str) -> Result<Pa
         }
     }
     let canonical = std::fs::canonicalize(&current).map_err(InboxError::Io)?;
-    if !canonical.starts_with(&root) {
+    if !canonical.starts_with(root) {
         return Err(InboxError::InvalidSubpath);
     }
-    if !std::fs::metadata(&canonical)
-        .map(|metadata| metadata.is_file())
-        .unwrap_or(false)
-    {
-        return Err(InboxError::FileNotFound);
+    let metadata = match std::fs::metadata(&canonical) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return Err(InboxError::FileNotFound),
+    };
+    Ok((canonical, metadata.len()))
+}
+
+/// Resolves the sidecar for an already-resolved payload using a validated
+/// canonical vault root.
+#[cfg(feature = "storage-json")]
+pub(crate) fn resolve_sidecar_in_root(
+    root: &Path,
+    payload_path: &Path,
+) -> Result<Option<PathBuf>, InboxError> {
+    let Some(sidecar) = metadata_sidecar_for(payload_path) else {
+        return Ok(None);
+    };
+    match std::fs::symlink_metadata(&sidecar) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(InboxError::Io(error)),
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(InboxError::InvalidSubpath);
+            }
+        }
     }
-    Ok(canonical)
+    let canonical = std::fs::canonicalize(&sidecar).map_err(InboxError::Io)?;
+    if !canonical.starts_with(root) {
+        return Err(InboxError::InvalidSubpath);
+    }
+    Ok(Some(canonical))
 }
 
 /// Ensures an optional relative subdirectory exists below a vault without

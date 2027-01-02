@@ -3,20 +3,74 @@ use std::path::{Path, PathBuf};
 
 use crate::error::InboxError;
 use crate::paths::{
-    canonical_vault_dir, is_payload_name, is_valid_subpath, metadata_sidecar_for,
-    resolve_existing_file,
+    canonical_vault_dir, is_payload_name, is_valid_subpath, resolve_existing_file_in_root,
+    resolve_sidecar_in_root,
 };
+
+/// A validated canonical vault directory that can resolve multiple entries
+/// without repeating vault-root canonicalization and checks.
+#[derive(Clone, Debug)]
+pub struct VaultRoot {
+    root: PathBuf,
+}
+
+/// A resolved payload together with the ciphertext size read while validating
+/// that it is a regular file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPayload {
+    pub path: PathBuf,
+    pub ciphertext_size: u64,
+}
+
+impl VaultRoot {
+    /// Validates the vault directory once for subsequent operations.
+    pub fn open(vault_dir: &Path) -> Result<Self, InboxError> {
+        Ok(Self {
+            root: canonical_vault_dir(vault_dir)?,
+        })
+    }
+
+    /// Lists encrypted payload paths in deterministic order using this root.
+    pub fn list_payloads(&self) -> Result<Vec<String>, InboxError> {
+        let mut payloads = Vec::new();
+        walk(&self.root, "", &mut payloads)?;
+        payloads.sort();
+        Ok(payloads)
+    }
+
+    /// Resolves a payload below this root and returns its ciphertext size.
+    pub fn resolve_payload(&self, relative_path: &str) -> Result<ResolvedPayload, InboxError> {
+        validate_payload_path(relative_path)?;
+        let (path, ciphertext_size) = resolve_existing_file_in_root(&self.root, relative_path)?;
+        Ok(ResolvedPayload {
+            path,
+            ciphertext_size,
+        })
+    }
+
+    /// Resolves a payload's adjacent sidecar using this root.
+    pub fn resolve_sidecar(&self, payload_path: &Path) -> Result<Option<PathBuf>, InboxError> {
+        resolve_sidecar_in_root(&self.root, payload_path)
+    }
+}
+
+fn validate_payload_path(relative_path: &str) -> Result<(), InboxError> {
+    if !is_valid_subpath(relative_path) {
+        return Err(InboxError::InvalidSubpath);
+    }
+    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    if !is_payload_name(file_name) {
+        return Err(InboxError::InvalidPayloadPath);
+    }
+    Ok(())
+}
 
 /// Lists encrypted payload paths (relative, `/` separated) in deterministic
 /// order. Dotfiles, metadata sidecars, symlinks and non-payload files are
 /// excluded. Payloads are returned even if their sidecar is missing; callers
 /// decide how to treat incomplete deposits.
 pub fn list_payloads(vault_dir: &Path) -> Result<Vec<String>, InboxError> {
-    let root = canonical_vault_dir(vault_dir)?;
-    let mut payloads = Vec::new();
-    walk(&root, "", &mut payloads)?;
-    payloads.sort();
-    Ok(payloads)
+    VaultRoot::open(vault_dir)?.list_payloads()
 }
 
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), InboxError> {
@@ -50,14 +104,10 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), InboxErro
 /// Resolves an encrypted payload below a vault, rejecting sidecars and paths
 /// that escape the vault through `..`, absolute paths or symlinks.
 pub fn resolve_payload(vault_dir: &Path, relative_path: &str) -> Result<PathBuf, InboxError> {
-    if !is_valid_subpath(relative_path) {
-        return Err(InboxError::InvalidSubpath);
-    }
-    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
-    if !is_payload_name(file_name) {
-        return Err(InboxError::InvalidPayloadPath);
-    }
-    resolve_existing_file(vault_dir, relative_path)
+    validate_payload_path(relative_path)?;
+    Ok(VaultRoot::open(vault_dir)?
+        .resolve_payload(relative_path)?
+        .path)
 }
 
 /// Resolves the sidecar belonging to an already-resolved payload. Returns
@@ -67,24 +117,7 @@ pub fn resolve_sidecar(
     vault_dir: &Path,
     payload_path: &Path,
 ) -> Result<Option<PathBuf>, InboxError> {
-    let root = canonical_vault_dir(vault_dir)?;
-    let Some(sidecar) = metadata_sidecar_for(payload_path) else {
-        return Ok(None);
-    };
-    match std::fs::symlink_metadata(&sidecar) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(InboxError::Io(error)),
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(InboxError::InvalidSubpath);
-            }
-        }
-    }
-    let canonical = std::fs::canonicalize(&sidecar).map_err(InboxError::Io)?;
-    if !canonical.starts_with(&root) {
-        return Err(InboxError::InvalidSubpath);
-    }
-    Ok(Some(canonical))
+    VaultRoot::open(vault_dir)?.resolve_sidecar(payload_path)
 }
 
 /// Deletes a payload and its adjacent sidecar after validating both paths.

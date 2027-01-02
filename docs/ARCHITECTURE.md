@@ -98,7 +98,9 @@ plaintext uploads, unlock/lock, decrypted list/metadata/download and owner delet
 `upload-encrypted`. Raw endpoints work in both modes under their permission flags.
 
 Normal and raw listings share one entry collector; each endpoint applies its own permissions and
-unlock checks, and only the normal listing may decrypt sidecars for metadata.
+unlock checks, and only the normal listing may decrypt sidecars for metadata. The collector opens
+and canonicalizes the vault root once and reuses the payload size obtained while validating each
+resolved file, avoiding repeated root and size queries per entry.
 
 ### Session operations and ordering
 
