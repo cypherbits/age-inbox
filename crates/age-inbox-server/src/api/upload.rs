@@ -23,6 +23,8 @@ use super::types::{EncryptedUploadResV2, GenericRes, UploadQuery, UploadResV2};
 use super::util::{load_vault, map_path_rejection};
 
 const MAX_FIELD_BYTES: usize = 64 * 1024;
+const MAX_METADATA_INPUT_BYTES: usize = 512 * 1024;
+const MAX_METADATA_FIELDS: usize = 1024;
 const MAX_ENCRYPTED_METADATA_BYTES: usize = age_inbox::content::MAX_METADATA_BYTES + 64 * 1024;
 const UPLOAD_CHANNEL_CAPACITY: usize = 8;
 
@@ -185,10 +187,11 @@ async fn upload_service(
             let mut staging = UploadStaging::create(&vault_dir, subdir.as_deref(), &recipient)
                 .map_err(ApiError::from)?;
             let mut reader = UploadChannelReader::new(receiver);
-            staging.write_payload(&mut reader).map_err(ApiError::from)?;
-            let metadata = reader
+            let payload_size = staging.write_payload(&mut reader).map_err(ApiError::from)?;
+            let mut metadata = reader
                 .finish_value()
                 .map_err(|error| ApiError::from(age_inbox::InboxError::Io(error)))?;
+            metadata.filesize = Some(payload_size);
             staging.finish(&metadata).map_err(ApiError::from)
         });
 
@@ -270,6 +273,21 @@ async fn send_input<T>(
     })
 }
 
+fn add_metadata_input_bytes(total: &mut usize, bytes: usize) -> Result<(), ApiError> {
+    let next = total.checked_add(bytes).ok_or_else(|| {
+        ApiError::payload_too_large(format!(
+            "Metadata input exceeds the {MAX_METADATA_INPUT_BYTES}-byte limit"
+        ))
+    })?;
+    if next > MAX_METADATA_INPUT_BYTES {
+        return Err(ApiError::payload_too_large(format!(
+            "Metadata input exceeds the {MAX_METADATA_INPUT_BYTES}-byte limit"
+        )));
+    }
+    *total = next;
+    Ok(())
+}
+
 async fn parse_multipart(
     request: Request,
     state: &AppState,
@@ -279,7 +297,8 @@ async fn parse_multipart(
         .await
         .map_err(map_multipart_rejection)?;
     let mut found_file = false;
-    let mut file_bytes = 0u64;
+    let mut metadata_fields = 0usize;
+    let mut metadata_input_bytes = 0usize;
     let mut part_filename: Option<String> = None;
     let mut form_filename: Option<String> = None;
     let mut origin: Option<String> = None;
@@ -306,16 +325,23 @@ async fn parse_multipart(
             if let Some(filename) = field.file_name() {
                 let trimmed = filename.trim();
                 if !trimmed.is_empty() {
+                    add_metadata_input_bytes(&mut metadata_input_bytes, trimmed.len())?;
                     part_filename = Some(trimmed.to_string());
                 }
             }
             while let Some(chunk) = field.chunk().await.map_err(map_multipart_error)? {
-                file_bytes += chunk.len() as u64;
                 send_input(sender, UploadInput::Data(chunk.to_vec())).await?;
             }
             continue;
         }
 
+        metadata_fields += 1;
+        if metadata_fields > MAX_METADATA_FIELDS {
+            return Err(ApiError::payload_too_large(format!(
+                "Metadata exceeds the {MAX_METADATA_FIELDS}-field limit"
+            )));
+        }
+        add_metadata_input_bytes(&mut metadata_input_bytes, field_name.len())?;
         let mut bytes = Vec::new();
         while let Some(chunk) = field.chunk().await.map_err(map_multipart_error)? {
             if bytes.len().saturating_add(chunk.len()) > MAX_FIELD_BYTES {
@@ -324,6 +350,7 @@ async fn parse_multipart(
                     field_name, MAX_FIELD_BYTES
                 )));
             }
+            add_metadata_input_bytes(&mut metadata_input_bytes, chunk.len())?;
             bytes.extend_from_slice(&chunk);
         }
         let text = String::from_utf8(bytes).map_err(|_| {
@@ -385,7 +412,7 @@ async fn parse_multipart(
     let metadata = FileMetadata {
         filename: Some(filename),
         origin,
-        filesize: Some(file_bytes),
+        filesize: None,
         extended,
     };
     validate_metadata(&metadata).map_err(ApiError::from)?;

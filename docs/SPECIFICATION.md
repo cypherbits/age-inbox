@@ -145,12 +145,15 @@ Rules:
 - Extended metadata cannot replace reserved keys `filename`, `origin` or `filesize`.
 - The v2 HTTP metadata representation returns custom extended metadata inside a nested `extended` object; it is never flattened next to server-defined fields such as `plaintext_size` and `ciphertext_size`, which prevents duplicate or spoofed size keys. v1 preserves its legacy flattened shape.
 - Serialized plaintext metadata is limited to **256 KiB** on write and read. Exceeding the limit
-  is an error. In client mode the server does not parse sidecar plaintext and bounds the encrypted
-  sidecar to 320 KiB (256 KiB plus age overhead).
+  is an error. Server-mode HTTP uploads accept at most 1024 non-file fields and 512 KiB of
+  cumulative metadata input (field names and values) in addition to the 64 KiB per-field limit.
+  In client mode the server does not parse sidecar plaintext and bounds the encrypted sidecar to
+  320 KiB (256 KiB plus age overhead).
 - In client-mode vaults, uploaded payload and sidecar are stored byte-for-byte unchanged. Each is
   validated only as a binary age v1 file with an X25519 recipient stanza and without scrypt. The
-  server can check structure and recipient type but not that the file decrypts under the vault's
-  specific recipient.
+  inspection reads at most the first 64 KiB of each file and does not bound accepted payload size.
+  The server can check structure and recipient type but not that the file decrypts under the
+  vault's specific recipient.
 
 ### 4.3 Publication and incomplete deposits
 

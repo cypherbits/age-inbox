@@ -59,7 +59,8 @@ v1 file with an X25519 recipient stanza and rejecting scrypt/passphrase files. T
 stanza contains an ephemeral share, not the owner's recipient, and age headers are anonymous and
 MACed with the file key. Therefore the server can verify structure and recipient type, not that a
 file decrypts under the specific configured recipient. That check happens when the owner decrypts
-the downloaded pair locally. Client-mode sidecar ciphertext is bounded to 320 KiB by the server.
+the downloaded pair locally. Header validation inspects at most the first 64 KiB of each file;
+client-mode sidecar ciphertext is bounded to 320 KiB by the server.
 
 ## Streaming and partial reads
 
@@ -112,8 +113,8 @@ sizing and the chunks it decrypts, not the omitted chunks.
   handles only ciphertext on the server. Transport security (TLS), host hardening and filesystem
   access controls remain necessary in both modes.
 - Metadata plaintext read is bounded to 256 KiB; client-mode metadata ciphertext to 320 KiB;
-  multipart non-file fields are bounded to 64 KiB each; upload bodies are bounded by
-  `MAX_UPLOAD_SIZE_BYTES`.
+  server-mode multipart metadata input to 1024 fields and 512 KiB; non-file fields are bounded to
+  64 KiB each; upload bodies are bounded by `MAX_UPLOAD_SIZE_BYTES`.
 
 ## Compatibility references
 

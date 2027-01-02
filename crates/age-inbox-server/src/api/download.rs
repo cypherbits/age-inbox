@@ -15,7 +15,7 @@ use age_inbox::paths::is_valid_name;
 use age_inbox::storage::{resolve_payload, resolve_sidecar};
 
 use super::error::{ApiError, V1Error};
-use super::http_range::{evaluate_range, RangeDecision};
+use super::http_range::{parse_range_request, resolve_range, RangeDecision, RangeRequest};
 use super::list::session_failure_to_error;
 use super::response::{basename_from_metadata, content_disposition};
 use super::state::AppState;
@@ -116,18 +116,8 @@ async fn download_service(
         .await
         .map_err(|failure| session_failure_to_error(failure, false))?;
 
-    let wants_total = !headers.contains_key(header::IF_RANGE)
-        && headers.get_all(header::RANGE).iter().count() == 1
-        && headers
-            .get(header::RANGE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| {
-                value
-                    .trim()
-                    .split_once('=')
-                    .map(|(unit, _)| unit.to_ascii_lowercase())
-            })
-            .is_some_and(|unit| unit == "bytes");
+    let range_request = parse_range_request(&headers);
+    let wants_total = matches!(range_request, RangeRequest::Bytes(_));
 
     let vault_dir = handle.dir;
     let relative = relative_path.to_string();
@@ -171,7 +161,7 @@ async fn download_service(
     .await?;
 
     let decision = match total_size {
-        Some(total) => evaluate_range(&headers, total),
+        Some(total) => resolve_range(range_request, total),
         None => RangeDecision::Full,
     };
     if decision == RangeDecision::Unsatisfiable {

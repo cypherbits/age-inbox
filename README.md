@@ -40,7 +40,7 @@ Files and uploads are streamed with bounded memory.
 - [docs/CRYPTO_MODEL.md](docs/CRYPTO_MODEL.md) — derivation parameters, streaming and partial-read authentication.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — HTTP behavior, global unlock, upload, Range and size semantics.
 - [docs/API.md](docs/API.md) — endpoint summary and v1/v2 differences.
-- [docs/openapi.yaml](docs/openapi.yaml) — machine-readable **OpenAPI 3.1.1** contract (`info.version` 2.2.0).
+- [docs/openapi.yaml](docs/openapi.yaml) — machine-readable **OpenAPI 3.1.1** contract (`info.version` 2.3.0).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — workspace layout, state, request lifecycle and tests.
 - [crates/age-inbox/API.md](crates/age-inbox/API.md) — reusable synchronous Rust library API.
 
@@ -169,8 +169,10 @@ curl -sS -X POST "http://localhost:3000/v2/inbox/$VAULT/lock"
 | `MAX_UPLOAD_SIZE_BYTES` | `1073741824` (1 GiB) | Router request body limit; overflow returns 413. |
 | `RUST_LOG` | `info` | `tracing` filter. |
 
-Uploads also enforce 64 KiB per non-file multipart field and 256 KiB serialized metadata. Encrypted
-metadata parts in `upload-encrypted` are limited to 320 KiB of ciphertext.
+Uploads also enforce 64 KiB per non-file multipart field, 1024 non-file fields, 512 KiB of
+cumulative metadata input and 256 KiB serialized metadata. Encrypted metadata parts in
+`upload-encrypted` are limited to 320 KiB of ciphertext; age header validation inspects at most
+the first 64 KiB of each file.
 
 CORS is enabled only when `CORS_ALLOWED_ORIGINS` is set. `CORS_ALLOW_CREDENTIALS=true` cannot be
 combined with a wildcard (`*`) origin, methods, headers or exposed headers; the server rejects that

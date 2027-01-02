@@ -198,6 +198,50 @@ async fn v2_upload_requires_one_named_file_and_respects_field_and_metadata_limit
 }
 
 #[tokio::test]
+async fn v2_upload_enforces_cumulative_metadata_limits_and_cleans_partial_payloads() {
+    let (base_url, dir) = common::setup_app().await;
+    let client = reqwest::Client::new();
+    let name = create_v2(&client, &base_url, false).await;
+
+    let mut too_many_fields = Form::new();
+    for index in 0..1025 {
+        too_many_fields = too_many_fields.text(format!("field_{index}"), "x");
+    }
+    too_many_fields = too_many_fields.part("file", tiny_file("fields.txt", b"x"));
+    expect_error(
+        upload(&client, &base_url, &name, too_many_fields).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    )
+    .await;
+    assert_no_deposits(dir.path());
+
+    let mut too_many_bytes = Form::new();
+    for index in 0..9 {
+        too_many_bytes = too_many_bytes.text(format!("field_{index}"), "x".repeat(60_000));
+    }
+    too_many_bytes = too_many_bytes.part("file", tiny_file("bytes.txt", b"x"));
+    expect_error(
+        upload(&client, &base_url, &name, too_many_bytes).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    )
+    .await;
+    assert_no_deposits(dir.path());
+
+    let partial_payload = Form::new()
+        .part("file", tiny_file("partial.bin", &vec![7u8; 100_000]))
+        .text("origin", "x".repeat(64 * 1024 + 1));
+    expect_error(
+        upload(&client, &base_url, &name, partial_payload).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    )
+    .await;
+    assert_no_deposits(dir.path());
+}
+
+#[tokio::test]
 async fn v2_upload_uses_part_filename_fallback_and_rejects_disabled_subfolders() {
     let (base_url, _dir) = common::setup_app().await;
     let client = reqwest::Client::new();

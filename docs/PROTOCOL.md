@@ -79,8 +79,10 @@ v2 returns `401` with `vault_locked` or `vault_unlock_expired`.
 
 1. Validate name/query path and load config; require `allow_upload` and, when a subfolder is
    supplied, `allow_subfolders` and valid subpath.
-2. Require one multipart `file` part. Non-file fields max 64 KiB, serialized metadata max 256 KiB,
-   body max `MAX_UPLOAD_SIZE_BYTES` (default 1 GiB). Violations return 413 and abort staging.
+2. Require one multipart `file` part. Non-file fields max 64 KiB each, at most 1024 non-file
+   fields and 512 KiB of cumulative metadata input (field names and values), serialized metadata
+   max 256 KiB, body max `MAX_UPLOAD_SIZE_BYTES` (default 1 GiB). Violations return 413 and abort
+   staging.
 3. Stream file chunks through a bounded channel into blocking `UploadStaging::write_payload`;
    chunks are encrypted incrementally as age ciphertext in a temporary file and synced.
 4. Reserved fields: `filename` (non-empty wins; else multipart part filename), `origin`, and
@@ -89,7 +91,8 @@ v2 returns `401` with `vault_locked` or `vault_unlock_expired`.
    keys (`filename`, `origin`, `filesize`) and invalid JSON/UTF-8 are rejected with 400.
 5. Validate metadata, encrypt/sync sidecar temporary file, publish sidecar, then publish payload
    without overwriting pre-existing files. Any failure removes this upload's temporary/partially
-   published files. `metadata.filesize` is recorded as the plaintext bytes streamed in step 3.
+   published files. `metadata.filesize` is taken from the bytes counted by the encrypting writer
+   and is also returned as `plaintext_size`.
 6. v2 response: `200 {"path": "sub/drop-<hex>.age", "plaintext_size": N}`. v1 response:
    `200 {"message": "File <path> uploaded successfully"}`.
 
@@ -106,8 +109,9 @@ Passing the wrong field combination returns `400 invalid_request`; an invalid re
 `file` part (raw `.age`) and one binary `metadata` part (raw `.meta.age`); duplicate, missing or
 unknown parts are rejected. The payload is bounded by `MAX_UPLOAD_SIZE_BYTES`; metadata ciphertext
 is limited to 320 KiB (`MAX_METADATA_BYTES` plus overhead). Both files must have a valid binary
-age v1 header with an X25519 recipient stanza and must not be scrypt-encrypted; validation failure
-returns `400 invalid_encrypted_file`. The server cannot prove the file is decryptable by the
+age v1 header with an X25519 recipient stanza and must not be scrypt-encrypted; validation reads
+at most the first 64 KiB of each file (header and nonce prefix) and never limits accepted payload
+size by that inspection budget. Validation failure returns `400 invalid_encrypted_file`. The server cannot prove the file is decryptable by the
 configured recipient because X25519 recipient stanzas are anonymous. It stores both parts
 unchanged under generated `drop-...` names using the same temporary-file, sync and sidecar-first
 no-clobber publication as server uploads. Response:
@@ -127,6 +131,9 @@ Both decrypted and raw downloads implement single-range RFC 9110 semantics:
 | Zero-length **plaintext** with any Range | `200` empty (Range ignored) |
 
 `If-Range` is intentionally ignored with full 200 because no matching strong validator is emitted.
+The request headers are parsed and filtered before a decrypted download asks age for its
+authenticated plaintext size; ignored or malformed ranges therefore do not read the final chunk.
+A usable `bytes=` range still authenticates the final chunk to resolve bounds or report `416`.
 `Content-Disposition` follows RFC 6266: safe quoted ASCII fallback; UTF-8 `filename*` when needed;
 controls/quotes/backslashes cannot break the header.
 

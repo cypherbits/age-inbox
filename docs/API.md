@@ -6,7 +6,7 @@ to the OpenAPI document. Behavioral details and flows are in [`PROTOCOL.md`](PRO
 
 ## Versions
 
-`info.version` is the HTTP contract version (`2.2.0` and later), independent from Cargo package
+`info.version` is the HTTP contract version (`2.3.0` and later), independent from Cargo package
 versions.
 
 - **v2 (`/v2/inbox...`)** — recommended for new clients: structured errors, query `path` parameter
@@ -48,11 +48,12 @@ Conflicting or missing mode fields return `400 invalid_request`; an invalid reci
 `400 invalid_public_key`.
 
 Uploads accept one multipart `file` part plus optional `filename`, `origin`, `extended` JSON and
-unknown string fields. Non-file fields are limited to 64 KiB, serialized metadata to 256 KiB,
-request bodies to `MAX_UPLOAD_SIZE_BYTES` (1 GiB default). `upload-encrypted` accepts exactly one
-binary `file` and one binary `metadata` part (both age v1 files with an X25519 recipient stanza),
-limits the metadata ciphertext to 320 KiB, stores both unchanged and returns
-`{path, ciphertext_size}` for the payload. The server cannot verify decryptability by the
+unknown string fields. Non-file fields are limited to 64 KiB each, 1024 fields and 512 KiB of
+cumulative metadata input, serialized metadata to 256 KiB, and request bodies to
+`MAX_UPLOAD_SIZE_BYTES` (1 GiB default). `upload-encrypted` accepts exactly one binary `file` and
+one binary `metadata` part (both age v1 files with an X25519 recipient stanza), limits the
+metadata ciphertext to 320 KiB, inspects at most the first 64 KiB of each file for header
+validation, stores both unchanged and returns `{path, ciphertext_size}` for the payload. The server cannot verify decryptability by the
 configured public key. Responses use:
 
 ```json

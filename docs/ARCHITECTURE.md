@@ -67,7 +67,8 @@ only identity derivation and content streaming are compiled.
   canonical vault root; symlinks are rejected.
 - **Strict config:** absent permissions return `MissingPermissions`; malformed or partial
   permissions return `InvalidConfig`. Nothing is defaulted or rewritten on read.
-- **Limits and ranges:** metadata read/write enforces 256 KiB. Range start/end and plaintext bounds
+- **Limits and ranges:** metadata read/write enforces 256 KiB. Encrypted client uploads inspect at
+  most the first 64 KiB of each file for age header validation. Range start/end and plaintext bounds
   are checked; a premature EOF is an error. Full decryption authenticates all chunks.
 
 ## Server boundaries
@@ -93,6 +94,9 @@ Mode and permissions are read from `.inbox-age.config` on every request. Client-
 plaintext uploads, unlock/lock, decrypted list/metadata/download and owner delete in v1 and v2
 (`403 vault_mode_not_allowed` in v2; legacy error envelope in v1). Server-mode vaults reject
 `upload-encrypted`. Raw endpoints work in both modes under their permission flags.
+
+Normal and raw listings share one entry collector; each endpoint applies its own permissions and
+unlock checks, and only the normal listing may decrypt sidecars for metadata.
 
 ### Session operations and ordering
 
@@ -134,7 +138,9 @@ plaintext uploads, unlock/lock, decrypted list/metadata/download and owner delet
   released.
 - **Raw payload and metadata download:** seeks the ciphertext file on disk and uses the same
   RFC 9110 range decision. The v2 metadata variant resolves the payload's adjacent `.meta.age`
-  sidecar. Decrypted read routes add `Cache-Control: no-store` through a route-scoped middleware.
+  sidecar. Decrypted downloads parse and filter `Range` before calling `plaintext_len`, so ignored
+  headers do not read the final chunk. Decrypted read routes add `Cache-Control: no-store` through
+  a route-scoped middleware.
 - **Range decisions** (shared): single `bytes=` range; suffix larger than a non-empty file selects
   the whole representation; valid-but-unsatisfiable returns 416 with `Content-Range: bytes */N`;
   zero-length plaintext ignores ranges and returns 200 empty; unknown units, multiple ranges,
@@ -150,11 +156,13 @@ plaintext uploads, unlock/lock, decrypted list/metadata/download and owner delet
   invalid `extended` JSON are rejected.
 - Client-mode `upload-encrypted` requires exactly one `file` and one `metadata` binary part and
   rejects unknown or duplicate parts. Metadata ciphertext is capped at 320 KiB; each file must be
-  a valid age v1 file with an X25519 recipient stanza and no scrypt.
+  a valid age v1 file with an X25519 recipient stanza and no scrypt. Header validation reads at
+  most the first 64 KiB of each file, independent of payload size.
 - `filename` (if non-empty) wins over the multipart part filename; whitespace-only falls back.
-- Non-file fields are capped at 64 KiB; serialized metadata at 256 KiB; the request body by
-  `DefaultBodyLimit` (`MAX_UPLOAD_SIZE_BYTES`, 1 GiB default). All overflow paths return 413 and
-  await staging cleanup.
+- Non-file fields are capped at 64 KiB each, 1024 fields and 512 KiB of cumulative metadata input;
+  serialized metadata at 256 KiB; the request body by `DefaultBodyLimit`
+  (`MAX_UPLOAD_SIZE_BYTES`, 1 GiB default). All overflow paths return 413 and await staging
+  cleanup. Stored `filesize` comes from the encrypting writer's byte count.
 - `router_with_max_body_size(state, limit)` exposes an explicit limit for embedders and tests.
 
 ### Modules (`crates/age-inbox-server/src/api`)

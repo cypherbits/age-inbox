@@ -86,7 +86,7 @@ fn router_routes() -> HashSet<(String, String)> {
 fn openapi_paths_methods_and_refs_match_the_router_contract() {
     let root = spec();
     assert_eq!(root["openapi"], "3.1.1");
-    assert_eq!(root["info"]["version"], "2.2.0");
+    assert_eq!(root["info"]["version"], "2.3.0");
 
     let mut refs = Vec::new();
     collect_refs(&root, &mut refs);

@@ -472,12 +472,16 @@ fn copy_raw_file<R: Read + ?Sized>(file: File, reader: &mut R) -> Result<u64, In
     Ok(written)
 }
 
+const MAX_CLIENT_AGE_INSPECTION_BYTES: u64 = 64 * 1024;
+
 /// Accepts a valid binary age v1 file intended for an X25519 recipient. This
 /// validates structure and recipient type only; without a private key the
-/// server cannot prove the file is decryptable by a specific recipient.
+/// server cannot prove the file is decryptable by a specific recipient. The
+/// parser may read only the bounded header/nonce prefix, never the whole file.
 fn validate_client_age_file(path: &Path) -> Result<(), InboxError> {
     let file = File::open(path).map_err(InboxError::Io)?;
-    let decryptor = age::Decryptor::new_buffered(BufReader::new(file)).map_err(|error| {
+    let bounded = file.take(MAX_CLIENT_AGE_INSPECTION_BYTES);
+    let decryptor = age::Decryptor::new_buffered(BufReader::new(bounded)).map_err(|error| {
         InboxError::InvalidEncryptedFile(format!("invalid age header: {error}"))
     })?;
     if decryptor.is_scrypt() {

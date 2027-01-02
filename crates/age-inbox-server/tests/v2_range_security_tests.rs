@@ -789,6 +789,59 @@ fn permissions_without(flag: &str) -> Value {
 }
 
 #[tokio::test]
+async fn ignored_ranges_do_not_read_the_final_chunk_before_returning_headers() {
+    let (base_url, dir) = common::setup_app().await;
+    let client = reqwest::Client::new();
+    create_vault(&client, &base_url, "range-vault", "pw", json!({})).await;
+    let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    let path = upload(
+        &client,
+        &base_url,
+        "range-vault",
+        "corrupt.bin",
+        "test",
+        payload,
+    )
+    .await;
+    let payload_path = dir.path().join("range-vault").join(&path);
+    let mut encrypted = std::fs::read(&payload_path).unwrap();
+    *encrypted.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&payload_path, encrypted).unwrap();
+    unlock(&client, &base_url, "range-vault", "pw").await;
+
+    for header in ["bytes=abc-def", "bytes=0-1,5-6"] {
+        let response = client
+            .get(format!("{base_url}/v2/inbox/range-vault/download"))
+            .query(&[("path", path.as_str())])
+            .header("Range", header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{header}");
+        assert!(
+            response.bytes().await.is_err(),
+            "ignored range should behave like a full stream and fail at the corrupted final chunk"
+        );
+    }
+
+    let if_range = client
+        .get(format!("{base_url}/v2/inbox/range-vault/download"))
+        .query(&[("path", path.as_str())])
+        .header("Range", "bytes=0-9")
+        .header("If-Range", "\"some-validator\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(if_range.status(), StatusCode::OK);
+    assert!(if_range.bytes().await.is_err());
+
+    let response = download(&client, &base_url, "range-vault", &path, Some("bytes=0-9")).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "crypto_error");
+}
+
+#[tokio::test]
 async fn v2_permission_flags_deny_each_operation_with_structured_errors() {
     let (base_url, dir) = common::setup_app().await;
     let client = reqwest::Client::new();

@@ -1,7 +1,7 @@
 openapi: 3.1.1
 info:
   title: Age Inbox API
-  version: 2.2.0
+  version: 2.3.0
   summary: Password-protected age-encrypted drop-off inboxes
   description: |
     Age Inbox stores age-encrypted payloads (`.age`) and encrypted JSON metadata sidecars
@@ -181,7 +181,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
         '413':
-          description: A non-file field exceeded 64 KiB, serialized metadata exceeded 256 KiB, or the request body limit was exceeded. The body limit is configurable with MAX_UPLOAD_SIZE_BYTES.
+          description: A non-file field exceeded 64 KiB, metadata exceeded 1024 fields or 512 KiB of input, serialized metadata exceeded 256 KiB, or the request body limit was exceeded. The body limit is configurable with MAX_UPLOAD_SIZE_BYTES.
           content:
             application/json:
               schema:
@@ -788,8 +788,10 @@ paths:
         server. Exactly one `file` part is required. Reserved fields (`filename`, `origin`,
         `extended`) may appear once; unknown named fields become string entries in encrypted
         metadata. `filename` takes precedence over the file part's filename; an empty `filename`
-        falls back to the part filename. A non-file field is limited to 64 KiB, serialized
-        metadata to 256 KiB, and the request body to `MAX_UPLOAD_SIZE_BYTES` (1 GiB default).
+        falls back to the part filename. A non-file field is limited to 64 KiB, at most 1024
+        non-file fields and 512 KiB of metadata input are accepted, serialized metadata is limited
+        to 256 KiB, and the request body to `MAX_UPLOAD_SIZE_BYTES` (1 GiB default). The stored
+        `filesize` is the exact plaintext byte count produced by the encrypting writer.
         Payload and sidecar are published sidecar-first without overwriting existing files.
         Uploads do not require unlock; `allow_upload` and (for subfolders) `allow_subfolders` gate them.
         This endpoint is available only for `mode: server` vaults; client-mode vaults must use
@@ -857,7 +859,8 @@ paths:
         stanza and must not be passphrase-encrypted; the server validates structure and recipient
         type only and cannot prove decryptability by the configured recipient. The payload is
         bounded by `MAX_UPLOAD_SIZE_BYTES`; the encrypted metadata part is limited to 320 KiB.
-        Publication is sidecar-first without overwriting existing files.
+        Age header validation inspects at most the first 64 KiB of each file without limiting the
+        payload size. Publication is sidecar-first without overwriting existing files.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
         - $ref: '#/components/parameters/UploadPathQuery'
@@ -1705,7 +1708,7 @@ components:
           description: Free-form source string stored encrypted.
         extended:
           type: string
-          description: JSON object merged into encrypted metadata; cannot replace `filename`, `origin` or `filesize` and cannot collide with another named field. Non-file fields are limited to 64 KiB and total serialized metadata to 256 KiB.
+          description: JSON object merged into encrypted metadata; cannot replace `filename`, `origin` or `filesize` and cannot collide with another named field. Non-file fields are limited to 64 KiB each, 1024 fields and 512 KiB of cumulative metadata input, and total serialized metadata to 256 KiB.
       additionalProperties: true
     EncryptedUploadForm:
       type: object
@@ -1719,7 +1722,7 @@ components:
         metadata:
           type: string
           format: binary
-          description: Client-encrypted metadata sidecar stored unchanged as `.meta.age`, limited to 320 KiB of ciphertext.
+          description: Client-encrypted metadata sidecar stored unchanged as `.meta.age`, limited to 320 KiB of ciphertext. Header validation reads at most the first 64 KiB of each uploaded file.
       additionalProperties: false
     EncryptedUploadResponseV2:
       type: object

@@ -197,7 +197,8 @@ impl EncryptedUploadStaging {
   `publish_upload` is the one-shot convenience wrapper.
 - `EncryptedUploadStaging` streams already-encrypted payload and metadata bytes unchanged into
   temporary files, syncs them, and before publication validates each as a binary age v1 file with
-  an X25519 recipient stanza and no scrypt (`InvalidEncryptedFile` on failure). `finish` publishes
+  an X25519 recipient stanza and no scrypt (`InvalidEncryptedFile` on failure). Header validation
+  inspects at most the first 64 KiB of each file, independent of payload size. `finish` publishes
   sidecar-first with the same rollback/no-clobber rules. `publish_encrypted_upload` is the one-shot
   convenience wrapper. The header check cannot prove decryptability by a specific recipient.
 
