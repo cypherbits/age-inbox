@@ -13,11 +13,11 @@
 │   ├── age-inbox/                     # package age-inbox (lib age_inbox)
 │   │   ├── src/crypto.rs              # explicit Argon2id + X25519 derivation
 │   │   ├── src/content.rs             # streaming age encrypt/decrypt + seekable ranges
-│   │   ├── src/config.rs              # strict vault configuration
+│   │   ├── src/config.rs              # strict vault configuration, mode and permissions
 │   │   ├── src/metadata.rs            # encrypted JSON metadata, size limits
 │   │   ├── src/paths.rs               # portable names, vault resolution, symlink checks
 │   │   ├── src/storage.rs             # listing, sidecar resolution, safe deletion
-│   │   ├── src/vault.rs               # exclusive create, password verification, staging upload
+│   │   ├── src/vault.rs               # exclusive create (server/client modes), unlock, staging upload/publication
 │   │   ├── tests/                     # unit/integration tests + legacy fixtures
 │   │   └── API.md
 │   └── age-inbox-server/              # package age-inbox-server (lib age_inbox_server + binary)
@@ -37,11 +37,11 @@ The server depends on the library and adapts it to Axum/Tokio.
 |---|---|
 | `crypto` | `derive_keys`, `vault_name_salt`; explicit parameters and compatibility. |
 | `content` | Streaming `encrypt_reader_to_writer` / `decrypt_age_file_to_writer`, `DecryptedFile<R: Read + Seek>` and `MAX_METADATA_BYTES`. |
-| `config` | `VaultPermissions`, `VaultConfig`, strict `parse_vault_config` / `read_vault_config_file`. |
+| `config` | `VaultMode` (`server`/`client`), `VaultPermissions`, `VaultConfig`, strict `parse_vault_config` / `read_vault_config_file`. |
 | `metadata` | `FileMetadata`, validation, size-limited encrypted sidecar read/write. |
 | `paths` | portable name/subpath validators, sidecar naming, canonical containment, safe subdir creation. |
 | `storage` | `list_payloads`, `resolve_payload`, `resolve_sidecar`, `delete_payload`. |
-| `vault` | `create_vault`, `unlock_vault` (stateless password verification returning identity), `UploadStaging`, `publish_upload`, filename generation. |
+| `vault` | `create_vault` (server), `create_client_vault` (public recipient), `unlock_vault` (stateless, server mode), `UploadStaging`, `EncryptedUploadStaging`, publication helpers, filename generation. |
 | `error` | `InboxError` variants for configuration, validation, I/O, crypto, ranges and limits. |
 
 Storage/JSON modules are behind the default `storage-json` feature. With `default-features = false`
@@ -52,13 +52,17 @@ only identity derivation and content streaming are compiled.
 - **Exclusive vault creation:** `create_vault` derives the key first and uses `create_dir`
   (not a check-then-create) so concurrent creators have one winner; config is written via an
   exclusive temporary file and rename. Failure before publish removes the empty vault directory.
+  `create_client_vault` validates the supplied X25519 recipient and stores it without deriving or
+  persisting any private key.
 - **Vault verification:** `unlock_vault` resolves a real non-symlink vault directory, strictly
-  parses config, derives the identity and compares the public recipient. It stores no session.
+  parses config, rejects client-mode vaults, derives the identity and compares the public
+  recipient. It stores no session.
 - **Staged uploads:** `UploadStaging::create` reserves two unique `.tmp` files. `write_payload`
   finalizes and syncs encrypted payload; `finish(metadata)` validates/encrypts/syncs metadata, then
   publishes sidecar first and payload second using `hard_link` + removal so existing destinations
   are never overwritten. Failure removes the operation's published sidecar; `Drop` removes
-  temporary files.
+  temporary files. `EncryptedUploadStaging` follows the same lifecycle for client-encrypted files,
+  validates both age v1 X25519 headers before publication and stores bytes unchanged.
 - **Canonical paths:** existing targets and sidecars are canonicalized and checked against the
   canonical vault root; symlinks are rejected.
 - **Strict config:** absent permissions return `MissingPermissions`; malformed or partial
@@ -80,7 +84,15 @@ pub struct AppState {
 
 `AppState::new` creates defaults: 64 stripes, KDF concurrency 2, stream concurrency 16, one-hour
 unlock window. `AppState::with_unlock_duration` exists for tests. Only `unlocked_vaults` is mutable
-domain state; identities are keyed by vault name and shared process-wide.
+domain state; identities are keyed by vault name and shared process-wide. Only server-mode vaults
+use this state; client-mode vaults have no server identity.
+
+### Mode policy
+
+Mode and permissions are read from `.inbox-age.config` on every request. Client-mode vaults reject
+plaintext uploads, unlock/lock, decrypted list/metadata/download and owner delete in v1 and v2
+(`403 vault_mode_not_allowed` in v2; legacy error envelope in v1). Server-mode vaults reject
+`upload-encrypted`. Raw endpoints work in both modes under their permission flags.
 
 ### Session operations and ordering
 
@@ -98,12 +110,15 @@ domain state; identities are keyed by vault name and shared process-wide.
 ### Request lifecycle
 
 1. Validate vault name/path early; load config off the runtime in `spawn_blocking` (every request
-   re-reads config, so policy changes apply immediately and invalid config fails closed).
-2. Apply permission flags. Unlocked endpoints fetch the identity through the shared state.
+   re-reads config, so mode and policy changes apply immediately and invalid config fails closed).
+2. Apply the vault mode and permission flags. Unlocked endpoints fetch the identity through the
+   shared state only for server-mode vaults.
 3. Run filesystem/crypto work in blocking tasks. Uploads and decrypted downloads bridge blocking
-   code and async bodies through bounded `tokio::sync::mpsc` channels (capacity 8 for upload,
-   4 for downloads). Upload parser errors drop the sender, causing the staging task to see an
+   code and async bodies through bounded `tokio::sync::mpsc` channels (capacity 8 for upload, 4
+   for downloads). Upload parser errors drop the sender, causing the staging task to see an
    incomplete stream, clean temporary files, and complete before the error response is sent.
+   `upload-encrypted` streams the raw payload part and buffers only the bounded metadata part before
+   publishing.
 4. Map domain errors centrally to HTTP errors. V2 renders `{"error":{"code","message"}}`; v1
    preserves the old `{"error":"message"}` envelope and plain-text 416 responses.
 
@@ -129,10 +144,13 @@ domain state; identities are keyed by vault name and shared process-wide.
 
 ### Upload parsing
 
-- Requires `Content-Type: multipart/form-data`.
+- Server-mode plaintext uploads require `Content-Type: multipart/form-data`.
 - Exactly one `file` part; repeated file parts, repeated reserved fields, empty field names,
   duplicate field keys, collisions with `extended` JSON, reserved extended keys, invalid UTF-8 or
   invalid `extended` JSON are rejected.
+- Client-mode `upload-encrypted` requires exactly one `file` and one `metadata` binary part and
+  rejects unknown or duplicate parts. Metadata ciphertext is capped at 320 KiB; each file must be
+  a valid age v1 file with an X25519 recipient stanza and no scrypt.
 - `filename` (if non-empty) wins over the multipart part filename; whitespace-only falls back.
 - Non-file fields are capped at 64 KiB; serialized metadata at 256 KiB; the request body by
   `DefaultBodyLimit` (`MAX_UPLOAD_SIZE_BYTES`, 1 GiB default). All overflow paths return 413 and
@@ -147,8 +165,8 @@ domain state; identities are keyed by vault name and shared process-wide.
 | `state.rs` | `AppState`, unlock map, stripe/semaphore helpers, expiry reaper. |
 | `error.rs` | `ApiError`, `V1Error`, `InboxError` mapping, response envelopes. |
 | `types.rs` | Request/response DTOs for both versions. |
-| `vault.rs` | create/config/unlock/lock services and handlers. |
-| `upload.rs` | multipart parser, channel reader, staging orchestration. |
+| `vault.rs` | create/config/unlock/lock services, mode checks and handlers. |
+| `upload.rs` | plaintext and client-encrypted multipart parsing, channel readers, staging orchestration. |
 | `list.rs` | unlocked and raw listing, session error helper. |
 | `metadata.rs` | decrypted metadata v1/v2 DTO mapping. |
 | `download.rs` | decrypted full/range streaming and metadata hiding. |
@@ -175,7 +193,8 @@ not coordinate multiple server processes sharing one vault directory.
 - **HTTP v2:** complete owner flow, global unlock across clients, structured errors, multipart
   validation/limits/cleanup, JSON 413, range matrix, legacy fixture serving, metadata hiding,
   expiry/background eviction, delete restrictions, concurrent uploads, aborted-download permit
-  release and lock/unlock race ordering.
+  release, lock/unlock race ordering, and client-mode creation, encrypted upload validation,
+  local decryption and mode restrictions across v1/v2.
 - **Binary e2e:** spawns the compiled server, exercises v2 upload/range/metadata, restarts on the
   same vault directory and verifies persistence, then verifies a legacy fixture is served and
   deleted safely.

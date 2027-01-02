@@ -3,6 +3,7 @@ use axum::extract::Path;
 use axum::extract::State;
 use axum::Json;
 
+use age_inbox::config::VaultMode;
 use age_inbox::metadata::decrypt_metadata_file;
 use age_inbox::paths::is_valid_name;
 use age_inbox::storage::{ciphertext_size, list_payloads, resolve_payload, resolve_sidecar};
@@ -41,6 +42,9 @@ async fn list_service(
         return Err(ApiError::invalid_name());
     }
     let handle = load_vault(state, name).await?;
+    if handle.config.mode != VaultMode::Server {
+        return Err(ApiError::vault_mode_not_allowed());
+    }
     if !handle.config.permissions.allow_list {
         return Err(ApiError::permission_denied());
     }

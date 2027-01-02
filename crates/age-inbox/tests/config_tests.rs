@@ -1,5 +1,5 @@
 #![cfg(feature = "storage-json")]
-use age_inbox::config::{parse_vault_config, read_vault_config_file, VaultPermissions};
+use age_inbox::config::{parse_vault_config, read_vault_config_file, VaultMode, VaultPermissions};
 use age_inbox::crypto::derive_keys;
 use age_inbox::error::InboxError;
 use age_inbox::vault::create_vault;
@@ -22,6 +22,7 @@ fn modern_and_historical_complete_configs_are_accepted() {
     let config = parse_vault_config(&current).unwrap();
     assert_eq!(config.public_key, key);
     assert_eq!(config.permissions, VaultPermissions::default());
+    assert_eq!(config.mode, VaultMode::Server);
 
     let historical_complete = format!(
         "inbox-name: demo\npublic-key: {key}\nallow-subfolders: false\npermissions: {}\n",
@@ -42,6 +43,29 @@ fn modern_and_historical_complete_configs_are_accepted() {
         parse_vault_config(&conflicting),
         Err(InboxError::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn vault_mode_is_optional_and_strict() {
+    let key = key();
+    let permissions = permissions_line();
+    for (mode, expected) in [("server", VaultMode::Server), ("client", VaultMode::Client)] {
+        let content = format!("mode: {mode}\npublic-key: {key}\npermissions: {permissions}\n");
+        assert_eq!(parse_vault_config(&content).unwrap().mode, expected);
+    }
+    for invalid in [
+        format!("mode: invalid\npublic-key: {key}\npermissions: {permissions}\n"),
+        format!("mode: Client\npublic-key: {key}\npermissions: {permissions}\n"),
+        format!("mode: client\nmode: server\npublic-key: {key}\npermissions: {permissions}\n"),
+    ] {
+        assert!(
+            matches!(
+                parse_vault_config(&invalid),
+                Err(InboxError::InvalidConfig(_))
+            ),
+            "accepted: {invalid}"
+        );
+    }
 }
 
 #[test]

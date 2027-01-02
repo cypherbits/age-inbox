@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
+use age_inbox::config::VaultMode;
 use age_inbox::content::DecryptedFile;
 use age_inbox::metadata::decrypt_metadata_file;
 use age_inbox::paths::is_valid_name;
@@ -102,6 +103,9 @@ async fn download_service(
         return Err(ApiError::invalid_path("Invalid name or path"));
     }
     let handle = load_vault(state, name).await?;
+    if handle.config.mode != VaultMode::Server {
+        return Err(ApiError::vault_mode_not_allowed());
+    }
     if !handle.config.permissions.allow_download {
         return Err(ApiError::permission_denied());
     }

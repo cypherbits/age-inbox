@@ -3,6 +3,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 
+use age_inbox::config::VaultMode;
 use age_inbox::metadata::{decrypt_metadata_file, FileMetadata as CoreMetadata};
 use age_inbox::paths::is_valid_name;
 use age_inbox::storage::{ciphertext_size, resolve_payload, resolve_sidecar};
@@ -22,6 +23,9 @@ async fn metadata_service(
         return Err(ApiError::invalid_name());
     }
     let handle = load_vault(state, name).await?;
+    if handle.config.mode != VaultMode::Server {
+        return Err(ApiError::vault_mode_not_allowed());
+    }
     if !handle.config.permissions.allow_metadata {
         return Err(ApiError::permission_denied());
     }

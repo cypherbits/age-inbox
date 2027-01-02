@@ -1,3 +1,4 @@
+use age_inbox::config::VaultMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -19,6 +20,16 @@ pub struct CreateInboxPermissionsReq {
 pub struct CreateInboxReq {
     pub name: String,
     pub password: String,
+    pub permissions: Option<CreateInboxPermissionsReq>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateInboxV2Req {
+    pub name: String,
+    pub mode: Option<VaultMode>,
+    pub password: Option<String>,
+    pub public_key: Option<String>,
     pub permissions: Option<CreateInboxPermissionsReq>,
 }
 
@@ -92,6 +103,12 @@ pub struct FileQuery {
 pub struct UploadResV2 {
     pub path: String,
     pub plaintext_size: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EncryptedUploadResV2 {
+    pub path: String,
+    pub ciphertext_size: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

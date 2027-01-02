@@ -37,11 +37,15 @@ The HTTP contract is defined normatively by [`openapi.yaml`](openapi.yaml), not 
   encrypts on their behalf.
 - Strict, fail-closed permission handling and portable path validation.
 
+Each vault is configured for one mode. In `server` mode the server encrypts plaintext uploads and
+may derive the identity from a password to decrypt. In `client` mode the vault stores only
+client-encrypted age files for a registered public recipient and never unlocks or decrypts.
+
 ## 3. Cryptographic identity
 
-### 3.1 Derivation parameters (normative)
+### 3.1 Server-mode derivation parameters (normative)
 
-A vault identity is derived deterministically from `(password, vault_name)`:
+A server-mode vault identity is derived deterministically from `(password, vault_name)`:
 
 1. Build a 16-byte salt from the UTF-8 bytes of `vault_name`:
    - copy the first `min(len, 16)` bytes into the salt;
@@ -63,12 +67,22 @@ They reproduce the keys produced by Age Inbox 0.1.0 (`age` 0.11.3, `argon2` 0.5 
 Compatibility is verified by fixed recipient vectors and by a vault fixture created with the
 previous implementation.
 
-### 3.2 Consequences and invariants
+### 3.2 Client-mode identity
 
-- Same password + same vault name => same X25519 keypair.
-- Changing either input => a different keypair; renaming a vault makes its ciphertext unreadable.
-- Vault names are key-derivation context, not arbitrary labels.
-- The password is never persisted. Changing a password is a new vault and requires re-uploading.
+A client-mode vault stores a standard classic age X25519 recipient (`age1...`) supplied at
+creation. The owner generates and keeps the matching identity outside the server with standard age
+tooling. The recipient is not derived from the vault name or a password. The server stores no
+private key and has no identity to unlock.
+
+### 3.3 Consequences and invariants
+
+- In server mode, same password + same vault name => same X25519 keypair.
+- In server mode, changing either input => a different keypair; renaming a vault makes its
+  ciphertext unreadable.
+- Vault names are key-derivation context in server mode, not arbitrary labels.
+- The password is never persisted. In server mode, changing a password is a new vault and requires
+  re-uploading. Client-mode keys come from standard age tooling and are independent of the vault
+  name and password.
 - Classic X25519 is the vault format. New post-quantum age recipient types are not part of this
   version. The `age` crate's `legacy` feature is enabled intentionally for classic X25519.
 - Secret key bytes and encoded secret strings use zeroizing buffers. Callers should wrap password
@@ -94,12 +108,15 @@ single path components/segments (see §5).
 
 ```
 inbox-name: <name>                # informational; not used for derivation
+mode: server|client               # optional; omitted means server
 public-key: age1...               # required, validated classic X25519 recipient
 permissions: {"allow_subfolders":false,"allow_upload":true,"allow_download":true,"allow_list":true,"allow_delete":true,"allow_metadata":true,"allow_lock_unlock":true}
 ```
 
 Rules:
 
+- `mode` is optional; absence means `server` for backward compatibility. Duplicate or unknown mode
+  values are errors.
 - `public-key` is required, validated and canonicalized. Duplicate or unknown fields are errors.
 - `permissions` is **mandatory** and must contain all seven booleans with no unknown fields.
 - Missing or malformed permissions fail closed. Defaults are never substituted on read.
@@ -128,7 +145,12 @@ Rules:
 - Extended metadata cannot replace reserved keys `filename`, `origin` or `filesize`.
 - The v2 HTTP metadata representation returns custom extended metadata inside a nested `extended` object; it is never flattened next to server-defined fields such as `plaintext_size` and `ciphertext_size`, which prevents duplicate or spoofed size keys. v1 preserves its legacy flattened shape.
 - Serialized plaintext metadata is limited to **256 KiB** on write and read. Exceeding the limit
-  is an error.
+  is an error. In client mode the server does not parse sidecar plaintext and bounds the encrypted
+  sidecar to 320 KiB (256 KiB plus age overhead).
+- In client-mode vaults, uploaded payload and sidecar are stored byte-for-byte unchanged. Each is
+  validated only as a binary age v1 file with an X25519 recipient stanza and without scrypt. The
+  server can check structure and recipient type but not that the file decrypts under the vault's
+  specific recipient.
 
 ### 4.3 Publication and incomplete deposits
 
@@ -147,7 +169,9 @@ Publication is not a filesystem transaction across two files. A process or host 
 the two publish steps can leave a sidecar without a payload; such an orphan carries no payload and
 is never treated as a complete deposit. A payload without a sidecar is incomplete and skipped by
 listing endpoints. External writers producing both files must follow the same naming and metadata
-rules; there is no HTTP endpoint accepting pre-encrypted payloads.
+rules. Server-mode uploads via HTTP accept plaintext multipart input; client-mode uploads via HTTP
+accept only pre-encrypted payload and sidecar parts, which are validated and published through the
+same staging rules.
 
 ## 5. Names, paths and file operations
 
@@ -174,10 +198,15 @@ names with extensions). Unicode is permitted.
 
 ### 6.1 Write
 
-An upload receives a recipient from vault configuration, one payload byte stream and metadata.
-The server generates `drop-<32 hex>.age`; the client's filename travels only in encrypted
-metadata. Exactly one `file` multipart part is accepted. Unknown named fields become extended
-string metadata. The uploader supplies no key material when using the HTTP server.
+In server mode, an upload receives a recipient from vault configuration, one payload byte stream
+and metadata. The server generates `drop-<32 hex>.age`; the client's filename travels only in
+encrypted metadata. Exactly one `file` multipart part is accepted. Unknown named fields become
+extended string metadata. The uploader supplies no key material when using the HTTP server.
+
+In client mode, an upload receives one pre-encrypted payload and one pre-encrypted metadata sidecar
+as binary multipart parts. The server stores both unchanged under generated `drop-...` names after
+validating their age v1 headers and the 320 KiB sidecar limit; no password, private key or
+decrypted metadata is needed. Uploaders encrypt using the vault's configured public recipient.
 
 ### 6.2 Read and authentication
 
@@ -194,8 +223,8 @@ string metadata. The uploader supplies no key material when using the HTTP serve
 
 ## 7. Access model and HTTP profile
 
-The HTTP server re-reads permissions on every request. The unlock state is **process-wide and
-per vault**, not per client:
+The HTTP server re-reads mode and permissions on every request. Server-mode vaults use an unlock
+state that is **process-wide and per vault**, not per client:
 
 - `unlock` verifies the password by re-deriving the identity and stores it in memory for the
   configured window (one hour default).
@@ -206,15 +235,21 @@ per vault**, not per client:
 - Wrong password is rejected. Lock/unlock and each operation respect their permission flags.
 - Raw endpoints require no unlock and remain governed by their permission flags, including
   `allow_delete`. Networks exposing raw delete accept unauthenticated deletion by design.
+- Client-mode vaults reject unlock/lock, decrypted reads, owner delete and plaintext uploads in
+  both API versions. They accept only encrypted uploads and expose raw endpoints according to
+  permissions; the server never holds a vault identity for them.
 - When `allow_metadata` is disabled, the v2 contract does not expose original filename/origin via
   list or download. The legacy v1 routes preserve their historical response shapes.
-- The server encrypts plaintext received over HTTP. It is not end-to-end encryption and does not
-  authenticate uploaders. Use TLS when the network is untrusted.
+- The server encrypts plaintext received over HTTP only in server mode. Server mode is not
+  end-to-end encryption and does not authenticate uploaders. Use TLS when the network is untrusted.
+  Client mode encrypts on the client; TLS still protects transport identity and access control.
 
 ## 8. Compatibility
 
 - Vault identity, configuration layout (for valid configurations), payload/sidecar names, age
   binary format and metadata field meanings are unchanged from Age Inbox 0.1.0.
+- A configuration without `mode` remains a server-mode vault. Changing mode does not re-encrypt or
+  migrate existing payloads.
 - No re-encryption or key migration is required by the refactor. Existing valid vaults are read
   in place. Legacy sidecars without `filesize` are valid.
 - Configuration files missing permissions need an explicit operator edit as described in §4.1.
@@ -229,7 +264,8 @@ per vault**, not per client:
 - HTTP contract details, transport configuration, auth schemes and client session isolation.
 - Multi-process coordination over one shared vault directory.
 - Key rotation, password change, re-encryption or post-quantum recipients.
-- Cryptographic sender authentication, payload-to-sidecar binding or random-access authenticity
-  of chunks that a ranged read never visits.
+- Cryptographic sender authentication, payload-to-sidecar binding, verifying that a
+  client-mode deposit decrypts under a specific recipient on the server, or random-access
+  authenticity of chunks that a ranged read never visits.
 - Recovery from a crash between sidecar and payload publication; incomplete deposits are simply
   not listed.

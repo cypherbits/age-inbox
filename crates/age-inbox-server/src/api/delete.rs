@@ -3,6 +3,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+use age_inbox::config::VaultMode;
 use age_inbox::paths::{is_valid_name, is_valid_subpath};
 use age_inbox::storage::delete_payload;
 
@@ -22,6 +23,9 @@ async fn delete_owned_service(
         return Err(ApiError::invalid_path("Invalid name or path"));
     }
     let handle = load_vault(state, name).await?;
+    if handle.config.mode != VaultMode::Server {
+        return Err(ApiError::vault_mode_not_allowed());
+    }
     if !handle.config.permissions.allow_delete {
         return Err(ApiError::permission_denied());
     }

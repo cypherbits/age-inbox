@@ -99,6 +99,30 @@ impl ApiError {
         )
     }
 
+    pub fn missing_metadata() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "missing_metadata",
+            "Missing 'metadata' field in multipart form",
+        )
+    }
+
+    pub fn invalid_public_key() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_public_key",
+            "Invalid age X25519 public key",
+        )
+    }
+
+    pub fn vault_mode_not_allowed() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "vault_mode_not_allowed",
+            "Operation not allowed in this vault mode",
+        )
+    }
+
     pub fn vault_locked(status: StatusCode) -> Self {
         Self::new(status, "vault_locked", "Vault is locked")
     }
@@ -163,6 +187,12 @@ impl From<InboxError> for ApiError {
                 StatusCode::BAD_REQUEST,
                 "unsupported_encryption",
                 "Passphrase encryption not supported",
+            ),
+            InboxError::ClientEncryptedVault => Self::vault_mode_not_allowed(),
+            InboxError::InvalidEncryptedFile(message) => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_encrypted_file",
+                format!("Invalid encrypted file: {message}"),
             ),
             InboxError::UnexpectedEof { .. } | InboxError::Crypto(_) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,

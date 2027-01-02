@@ -24,6 +24,8 @@ pub enum InboxError {
         actual: u64,
     },
     UnsupportedPassphrase,
+    ClientEncryptedVault,
+    InvalidEncryptedFile(String),
     Io(std::io::Error),
     Crypto(String),
     #[cfg(feature = "storage-json")]
@@ -58,6 +60,15 @@ impl Display for InboxError {
             ),
             Self::UnsupportedPassphrase => {
                 write!(f, "Passphrase-encrypted age files are not supported")
+            }
+            Self::ClientEncryptedVault => {
+                write!(
+                    f,
+                    "Client-encrypted vaults cannot be unlocked on the server"
+                )
+            }
+            Self::InvalidEncryptedFile(message) => {
+                write!(f, "Invalid encrypted file: {message}")
             }
             Self::Io(error) => write!(f, "I/O error: {error}"),
             Self::Crypto(message) => write!(f, "Crypto error: {message}"),

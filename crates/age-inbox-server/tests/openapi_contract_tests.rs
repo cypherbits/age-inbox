@@ -86,7 +86,7 @@ fn router_routes() -> HashSet<(String, String)> {
 fn openapi_paths_methods_and_refs_match_the_router_contract() {
     let root = spec();
     assert_eq!(root["openapi"], "3.1.1");
-    assert_eq!(root["info"]["version"], "2.1.0");
+    assert_eq!(root["info"]["version"], "2.2.0");
 
     let mut refs = Vec::new();
     collect_refs(&root, &mut refs);
@@ -130,6 +130,7 @@ fn openapi_paths_methods_and_refs_match_the_router_contract() {
         "createInboxV2",
         "getVaultConfigV2",
         "uploadFileV2",
+        "uploadFileEncryptedV2",
         "unlockVaultV2",
         "lockVaultV2",
         "listFilesV2",
@@ -213,13 +214,13 @@ fn openapi_paths_methods_and_refs_match_the_router_contract() {
                         "{operation_id} must require the path query parameter"
                     );
                 }
-                if operation_id == "uploadFileV2" {
+                if matches!(operation_id, "uploadFileV2" | "uploadFileEncryptedV2") {
                     let path_param = resolved.iter().find(|parameter| {
                         parameter["in"] == "query" && parameter["name"] == "path"
                     });
                     assert!(
                         path_param.is_some_and(|parameter| parameter["required"] == false),
-                        "uploadFileV2 path query parameter must be optional"
+                        "{operation_id} path query parameter must be optional"
                     );
                 }
             }
@@ -284,6 +285,22 @@ fn openapi_v2_documents_error_and_range_shapes() {
         .unwrap()
         .contains("Exactly one"));
     assert!(upload["responses"].get("413").is_some());
+
+    let encrypted_upload = &root["paths"]["/v2/inbox/{name}/upload-encrypted"]["post"];
+    assert!(encrypted_upload["description"]
+        .as_str()
+        .unwrap()
+        .contains("X25519"));
+    assert!(encrypted_upload["responses"].get("413").is_some());
+    assert_eq!(
+        root["paths"]["/v2/inbox/{name}/config"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/VaultConfigResponseV2"
+    );
+    let create_v2 = &components["schemas"]["CreateInboxRequestV2"];
+    for field in ["mode", "password", "public_key", "permissions"] {
+        assert!(create_v2["properties"].get(field).is_some(), "{field}");
+    }
 
     for operation in [
         &root["paths"]["/v2/inbox"]["post"],

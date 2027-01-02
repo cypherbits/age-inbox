@@ -1,12 +1,17 @@
 #![cfg(feature = "storage-json")]
 #![allow(deprecated)]
-use age_inbox::config::read_vault_config_file;
-use age_inbox::config::VaultPermissions;
-use age_inbox::content::{decrypt_age_file_range_to_writer, decrypt_age_file_to_writer};
+use age_inbox::config::VaultMode;
+use age_inbox::config::{read_vault_config_file, VaultPermissions};
+use age_inbox::content::{
+    decrypt_age_file_range_to_writer, decrypt_age_file_to_writer, encrypt_reader_to_writer,
+};
 use age_inbox::crypto::derive_keys;
 use age_inbox::error::InboxError;
-use age_inbox::metadata::{decrypt_metadata_file, FileMetadata};
-use age_inbox::vault::{create_vault, publish_upload, unlock_vault, UploadStaging};
+use age_inbox::metadata::{decrypt_metadata_file, encrypt_metadata_to_writer, FileMetadata};
+use age_inbox::vault::{
+    create_client_vault, create_vault, publish_encrypted_upload, publish_upload, unlock_vault,
+    UploadStaging,
+};
 use std::io::Cursor;
 use std::sync::{Arc, Barrier};
 
@@ -220,6 +225,112 @@ fn invalid_or_escaping_subdirectories_are_rejected() {
         entry_names(&vault_dir),
         vec![".inbox-age.config".to_string()]
     );
+}
+
+#[test]
+fn encrypted_upload_roundtrips_without_server_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = age::x25519::Identity::generate();
+    let public_key = identity.to_public().to_string();
+    let created = create_client_vault(
+        dir.path(),
+        "client-vault",
+        &public_key,
+        VaultPermissions::default(),
+    )
+    .unwrap();
+    assert_eq!(created.public_key, public_key);
+    let vault_dir = dir.path().join("client-vault");
+    let config = read_vault_config_file(&vault_dir).unwrap();
+    assert_eq!(config.mode, VaultMode::Client);
+    assert!(matches!(
+        unlock_vault(dir.path(), "client-vault", "pw"),
+        Err(InboxError::ClientEncryptedVault)
+    ));
+
+    let recipient: age::x25519::Recipient = public_key.parse().unwrap();
+    let payload: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+    let metadata = FileMetadata {
+        filename: Some("report.bin".into()),
+        origin: Some("client".into()),
+        filesize: Some(payload.len() as u64),
+        extended: Default::default(),
+    };
+    let mut encrypted_payload = Vec::new();
+    encrypt_reader_to_writer(&recipient, &mut payload.as_slice(), &mut encrypted_payload).unwrap();
+    let mut encrypted_metadata = Vec::new();
+    encrypt_metadata_to_writer(&recipient, &metadata, &mut encrypted_metadata).unwrap();
+
+    let published = publish_encrypted_upload(
+        &vault_dir,
+        Some("inbox"),
+        &mut encrypted_payload.as_slice(),
+        &mut encrypted_metadata.as_slice(),
+    )
+    .unwrap();
+    assert_eq!(published.ciphertext_size, encrypted_payload.len() as u64);
+    assert!(published.relative_path.starts_with("inbox/drop-"));
+    let payload_path = vault_dir.join(&published.relative_path);
+    let sidecar = age_inbox::paths::metadata_sidecar_for(&payload_path).unwrap();
+    assert_eq!(std::fs::read(&payload_path).unwrap(), encrypted_payload);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), encrypted_metadata);
+
+    let mut decoded = Vec::new();
+    decrypt_age_file_to_writer(&identity, &payload_path, &mut decoded).unwrap();
+    assert_eq!(decoded, payload);
+    assert_eq!(
+        decrypt_metadata_file(&identity, &sidecar).unwrap(),
+        metadata
+    );
+}
+
+#[test]
+fn encrypted_upload_rejects_invalid_age_files_and_cleans_temporaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = age::x25519::Identity::generate();
+    let public_key = identity.to_public().to_string();
+    let recipient: age::x25519::Recipient = public_key.parse().unwrap();
+    create_client_vault(
+        dir.path(),
+        "client-vault",
+        &public_key,
+        VaultPermissions::default(),
+    )
+    .unwrap();
+    let vault_dir = dir.path().join("client-vault");
+    let mut encrypted_metadata = Vec::new();
+    encrypt_metadata_to_writer(
+        &recipient,
+        &FileMetadata {
+            filename: Some("x.txt".into()),
+            ..Default::default()
+        },
+        &mut encrypted_metadata,
+    )
+    .unwrap();
+    let mut encrypted_payload = Vec::new();
+    encrypt_reader_to_writer(
+        &recipient,
+        &mut b"payload".as_slice(),
+        &mut encrypted_payload,
+    )
+    .unwrap();
+
+    for (payload, metadata) in [
+        (&b"plaintext"[..], encrypted_metadata.as_slice()),
+        (encrypted_payload.as_slice(), &b"plaintext"[..]),
+    ] {
+        let mut payload_reader = payload;
+        let mut metadata_reader = metadata;
+        let error =
+            publish_encrypted_upload(&vault_dir, None, &mut payload_reader, &mut metadata_reader)
+                .unwrap_err();
+        assert!(matches!(error, InboxError::InvalidEncryptedFile(_)));
+        assert_eq!(
+            entry_names(&vault_dir),
+            vec![".inbox-age.config".to_string()]
+        );
+    }
 }
 
 fn entry_names(dir: &std::path::Path) -> Vec<String> {

@@ -76,13 +76,16 @@ impl DecryptedFile<File> {
 ## `config` (`storage-json`)
 
 ```rust
+pub enum VaultMode { Server, Client }
 pub struct VaultPermissions { /* seven bool flags; Default: subfolders=false, others=true */ }
-pub struct VaultConfig { pub public_key: String, pub permissions: VaultPermissions }
+pub struct VaultConfig { pub public_key: String, pub permissions: VaultPermissions, pub mode: VaultMode }
 pub fn parse_vault_config(content: &str) -> Result<VaultConfig, InboxError>;
 pub fn read_vault_config_file(vault_dir: &Path) -> Result<VaultConfig, InboxError>;
 ```
 
-`public-key` is parsed and canonicalized as classic X25519. All seven permission fields are
+`mode` is parsed from `mode: server` or `mode: client`; when absent it defaults to `Server` for
+backward compatibility. Duplicate or unknown values are `InvalidConfig`. `public-key` is parsed
+and canonicalized as classic X25519. All seven permission fields are
 required; missing permissions yield `InboxError::MissingPermissions`, malformed/partial/unknown
 fields yield `InvalidConfig`. Historical `allow-subfolders` lines are accepted only alongside
 complete permissions and when consistent. Readers never rewrite configuration.
@@ -142,9 +145,13 @@ serialized metadata over 256 KiB are rejected. Reading sidecars enforces the sam
 ```rust
 pub struct CreateVaultResult { pub public_key: String }
 pub struct PublishedUpload { pub relative_path: String, pub plaintext_size: u64 }
+pub struct PublishedEncryptedUpload { pub relative_path: String, pub ciphertext_size: u64 }
 
 pub fn create_vault(
     vaults_dir: &Path, name: &str, password: &str, permissions: VaultPermissions,
+) -> Result<CreateVaultResult, InboxError>;
+pub fn create_client_vault(
+    vaults_dir: &Path, name: &str, public_key: &str, permissions: VaultPermissions,
 ) -> Result<CreateVaultResult, InboxError>;
 pub fn unlock_vault(vaults_dir: &Path, name: &str, password: &str) -> Result<Identity, InboxError>;
 pub fn generate_drop_filename() -> String;
@@ -152,6 +159,9 @@ pub fn publish_upload<R: Read + ?Sized>(
     vault_dir: &Path, subdir: Option<&str>, recipient: &Recipient,
     metadata: &FileMetadata, reader: &mut R,
 ) -> Result<PublishedUpload, InboxError>;
+pub fn publish_encrypted_upload<P: Read + ?Sized, M: Read + ?Sized>(
+    vault_dir: &Path, subdir: Option<&str>, payload: &mut P, metadata: &mut M,
+) -> Result<PublishedEncryptedUpload, InboxError>;
 
 pub struct UploadStaging { /* ... */ }
 impl UploadStaging {
@@ -161,16 +171,35 @@ impl UploadStaging {
         -> Result<u64, InboxError>;
     pub fn finish(self, metadata: &FileMetadata) -> Result<PublishedUpload, InboxError>;
 }
+
+pub struct EncryptedUploadStaging { /* ... */ }
+impl EncryptedUploadStaging {
+    pub fn create(vault_dir: &Path, subdir: Option<&str>) -> Result<Self, InboxError>;
+    pub fn write_payload<R: Read + ?Sized>(&mut self, reader: &mut R)
+        -> Result<u64, InboxError>;
+    pub fn write_metadata<R: Read + ?Sized>(&mut self, reader: &mut R)
+        -> Result<u64, InboxError>;
+    pub fn finish(self) -> Result<PublishedEncryptedUpload, InboxError>;
+}
 ```
 
-- `create_vault` derives keys, creates the directory exclusively and writes config atomically for
-  a new vault; concurrent creation has a single winner.
-- `unlock_vault` resolves the vault, validates config, derives keys and checks the public
-  recipient. It does not cache identity or check HTTP permission flags.
+- `create_vault` derives keys, creates the directory exclusively and writes config with
+  `mode: server` for a new vault; concurrent creation has a single winner.
+- `create_client_vault` parses and canonicalizes a classic age X25519 public recipient, does not
+  derive or store a private key, and writes config with `mode: client`. Invalid recipients return
+  `InvalidRecipient`.
+- `unlock_vault` resolves the vault, validates config, rejects client-mode vaults with
+  `ClientEncryptedVault`, derives keys for server-mode vaults and checks the public recipient. It
+  does not cache identity or check HTTP permission flags.
 - `UploadStaging` keeps encrypted payload and sidecar in temporary files, syncs them, publishes
   sidecar first and payload second without overwriting existing files, and rolls back its own
   partial publication on failure. Dropping an unfinished staging removes temporary files.
   `publish_upload` is the one-shot convenience wrapper.
+- `EncryptedUploadStaging` streams already-encrypted payload and metadata bytes unchanged into
+  temporary files, syncs them, and before publication validates each as a binary age v1 file with
+  an X25519 recipient stanza and no scrypt (`InvalidEncryptedFile` on failure). `finish` publishes
+  sidecar-first with the same rollback/no-clobber rules. `publish_encrypted_upload` is the one-shot
+  convenience wrapper. The header check cannot prove decryptability by a specific recipient.
 
 ## Errors
 
@@ -178,8 +207,8 @@ impl UploadStaging {
 `VaultNotFound`, `VaultConfigMissing`, `InvalidConfig(String)`, `MissingPermissions`,
 `InvalidRecipient(String)`, `InvalidPassword`, `FileNotFound`, `InvalidMetadata(String)`,
 `MetadataTooLarge { limit }`, `InvalidRange`, `UnexpectedEof { expected, actual }`,
-`UnsupportedPassphrase`, `Io(std::io::Error)`, `Crypto(String)` and (with `storage-json`)
-`Serialize(String)`.
+`UnsupportedPassphrase`, `ClientEncryptedVault`, `InvalidEncryptedFile(String)`, `Io(std::io::Error)`,
+`Crypto(String)` and (with `storage-json`) `Serialize(String)`.
 
 ## Example
 

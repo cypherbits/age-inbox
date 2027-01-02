@@ -26,8 +26,8 @@ use tower_http::cors::{Any, CorsLayer};
 pub use error::{ApiError, V1Error};
 pub use state::{spawn_expiry_reaper, AppState, DEFAULT_UNLOCK_DURATION};
 pub use types::{
-    CreateInboxRes, FileMetadata, ListedFile, ListedFileV2, MetadataResV2, RawListedFile,
-    RawListedFileV2, SessionResV2, UploadResV2,
+    CreateInboxRes, EncryptedUploadResV2, FileMetadata, ListedFile, ListedFileV2, MetadataResV2,
+    RawListedFile, RawListedFileV2, SessionResV2, UploadResV2,
 };
 
 fn env_var(name: &str) -> Option<String> {
@@ -254,6 +254,10 @@ fn versioned_routers() -> (Router<AppState>, Router<AppState>) {
         .route("/inbox", post(vault::create_v2))
         .route("/inbox/{name}/config", get(vault::config_v2))
         .route("/inbox/{name}/upload", post(upload::upload_v2))
+        .route(
+            "/inbox/{name}/upload-encrypted",
+            post(upload::upload_encrypted_v2),
+        )
         .route("/inbox/{name}/unlock", post(vault::unlock_v2))
         .route("/inbox/{name}/lock", post(vault::lock_v2))
         .route(

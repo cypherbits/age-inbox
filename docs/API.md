@@ -6,7 +6,7 @@ to the OpenAPI document. Behavioral details and flows are in [`PROTOCOL.md`](PRO
 
 ## Versions
 
-`info.version` is the HTTP contract version (`2.1.0` and later), independent from Cargo package
+`info.version` is the HTTP contract version (`2.2.0` and later), independent from Cargo package
 versions.
 
 - **v2 (`/v2/inbox...`)** — recommended for new clients: structured errors, query `path` parameter
@@ -14,32 +14,46 @@ versions.
   `extended`, and JSON 416 with `Content-Range`.
 - **v1 (`/inbox...`)** — legacy compatibility routes, original response shapes and wildcard paths.
 
-Both versions operate on the same vaults and process-wide unlock state. There is no per-client
-session token: after unlock any client that can reach the server can use the open window for that
-vault, constrained by permission flags. Unlock lasts one hour by default, can be refreshed, is
-closed for everyone by `lock`, and is lost on server restart.
+Both versions operate on the same vaults, permissions and process-wide unlock state. Each vault is
+in `mode: server` (the default when omitted) or `mode: client`. Server-mode vaults allow password
+unlock and decrypted reads; client-mode vaults store only client-encrypted age files and never
+unlock or decrypt. In client mode, unlock/lock, decrypted list/metadata/download, owner delete and
+plaintext uploads return `403 vault_mode_not_allowed`. Raw endpoints remain available in both
+modes. There is no per-client session token: after unlock in a server-mode vault any client that
+can reach the server can use the open window, constrained by permission flags. Unlock lasts one
+hour by default, can be refreshed, is closed for everyone by `lock`, and is lost on restart.
 
 ## v2 endpoint summary
 
-| Method | Path (relative to server) | Permission | Unlock |
-|---|---|---|---|
-| POST | `/v2/inbox` | — | No |
-| GET | `/v2/inbox/{name}/config` | — | No |
-| POST | `/v2/inbox/{name}/upload[?path=sub/dir]` | `allow_upload`; subfolders also `allow_subfolders` | No |
-| POST | `/v2/inbox/{name}/unlock` | `allow_lock_unlock` | No |
-| POST | `/v2/inbox/{name}/lock` | `allow_lock_unlock` | No |
-| GET | `/v2/inbox/{name}/list` | `allow_list`; names also gated by `allow_metadata` | Yes |
-| GET | `/v2/inbox/{name}/metadata?path=...` | `allow_metadata` | Yes |
-| GET | `/v2/inbox/{name}/download?path=...` | `allow_download` | Yes |
-| DELETE | `/v2/inbox/{name}/delete?path=...` | `allow_delete` | Yes |
-| GET | `/v2/inbox/{name}/raw/list` | `allow_list` | No |
-| GET | `/v2/inbox/{name}/raw/download?path=...` | `allow_download` | No |
-| GET | `/v2/inbox/{name}/raw/metadata?path=...` | `allow_download` and `allow_metadata` | No |
-| DELETE | `/v2/inbox/{name}/raw/delete?path=...` | `allow_delete` | No |
+| Method | Path (relative to server) | Permission | Unlock | Mode |
+|---|---|---|---|---|
+| POST | `/v2/inbox` | — | No | `server` or `client` selected in request |
+| GET | `/v2/inbox/{name}/config` | — | No | both (returns `mode`, `public_key`, `permissions`) |
+| POST | `/v2/inbox/{name}/upload[?path=sub/dir]` | `allow_upload`; subfolders also `allow_subfolders` | No | `server` |
+| POST | `/v2/inbox/{name}/upload-encrypted[?path=sub/dir]` | `allow_upload`; subfolders also `allow_subfolders` | No | `client` |
+| POST | `/v2/inbox/{name}/unlock` | `allow_lock_unlock` | No | `server` |
+| POST | `/v2/inbox/{name}/lock` | `allow_lock_unlock` | No | `server` |
+| GET | `/v2/inbox/{name}/list` | `allow_list`; names also gated by `allow_metadata` | Yes | `server` |
+| GET | `/v2/inbox/{name}/metadata?path=...` | `allow_metadata` | Yes | `server` |
+| GET | `/v2/inbox/{name}/download?path=...` | `allow_download` | Yes | `server` |
+| DELETE | `/v2/inbox/{name}/delete?path=...` | `allow_delete` | Yes | `server` |
+| GET | `/v2/inbox/{name}/raw/list` | `allow_list` | No | both |
+| GET | `/v2/inbox/{name}/raw/download?path=...` | `allow_download` | No | both |
+| GET | `/v2/inbox/{name}/raw/metadata?path=...` | `allow_download` and `allow_metadata` | No | both |
+| DELETE | `/v2/inbox/{name}/raw/delete?path=...` | `allow_delete` | No | both |
+
+In v2, create a server-mode vault with `name`, optional `mode: "server"` and `password`; create a
+client-mode vault with `name`, `mode: "client"` and an age X25519 `public_key` (no password).
+Conflicting or missing mode fields return `400 invalid_request`; an invalid recipient returns
+`400 invalid_public_key`.
 
 Uploads accept one multipart `file` part plus optional `filename`, `origin`, `extended` JSON and
 unknown string fields. Non-file fields are limited to 64 KiB, serialized metadata to 256 KiB,
-request bodies to `MAX_UPLOAD_SIZE_BYTES` (1 GiB default). Responses use:
+request bodies to `MAX_UPLOAD_SIZE_BYTES` (1 GiB default). `upload-encrypted` accepts exactly one
+binary `file` and one binary `metadata` part (both age v1 files with an X25519 recipient stanza),
+limits the metadata ciphertext to 320 KiB, stores both unchanged and returns
+`{path, ciphertext_size}` for the payload. The server cannot verify decryptability by the
+configured public key. Responses use:
 
 ```json
 {"error":{"code":"vault_locked","message":"Vault is locked"}}
@@ -64,6 +78,9 @@ Decrypted `list`, `metadata` and `download` responses in both API versions inclu
   `filesize` with ciphertext bytes instead of separate size fields.
 - Handler errors remain `{"error":"message"}`; Axum rejections and `416` remain plain text.
 - Owner delete returns `403` when locked/expired instead of v2 `401` codes.
+- Mode restrictions apply to both versions (`403` in v1 error envelope and `403
+  vault_mode_not_allowed` in v2). v1 creation always creates a server-mode vault and v1 config
+  returns only `permissions`.
 - `download` requires a decryptable sidecar and uses its filename regardless of `allow_metadata`
   (v2 hides original name/origin from list/download when `allow_metadata` is false).
 - v1 routes remain part of `openapi.yaml` and are covered by regression tests.

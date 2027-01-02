@@ -19,6 +19,6 @@ pub mod vault;
 pub use error::InboxError;
 
 #[cfg(feature = "storage-json")]
-pub use config::{VaultConfig, VaultPermissions};
+pub use config::{VaultConfig, VaultMode, VaultPermissions};
 #[cfg(feature = "storage-json")]
 pub use metadata::FileMetadata;

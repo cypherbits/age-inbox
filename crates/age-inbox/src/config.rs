@@ -3,6 +3,27 @@ use std::path::Path;
 
 use crate::error::InboxError;
 
+/// Encryption and unlock policy stored in `.inbox-age.config`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VaultMode {
+    /// Server receives plaintext uploads, encrypts them, and can unlock for
+    /// decrypted reads.
+    #[default]
+    Server,
+    /// Server stores only client-encrypted deposits and never unlocks them.
+    Client,
+}
+
+impl VaultMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Client => "client",
+        }
+    }
+}
+
 /// Per-vault operation flags stored in `.inbox-age.config`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +56,7 @@ impl Default for VaultPermissions {
 pub struct VaultConfig {
     pub public_key: String,
     pub permissions: VaultPermissions,
+    pub mode: VaultMode,
 }
 
 const CONFIG_FILE_NAME: &str = ".inbox-age.config";
@@ -60,6 +82,7 @@ pub fn parse_vault_config(content: &str) -> Result<VaultConfig, InboxError> {
     let mut inbox_name: Option<String> = None;
     let mut public_key: Option<String> = None;
     let mut permissions: Option<VaultPermissions> = None;
+    let mut mode: Option<VaultMode> = None;
     let mut legacy_allow_subfolders: Option<bool> = None;
 
     for (index, raw_line) in content.lines().enumerate() {
@@ -104,6 +127,22 @@ pub fn parse_vault_config(content: &str) -> Result<VaultConfig, InboxError> {
                     ))
                 })?;
                 public_key = Some(recipient.to_string());
+            }
+            "mode" => {
+                if mode.is_some() {
+                    return Err(InboxError::InvalidConfig(format!(
+                        "line {line_number}: duplicate mode"
+                    )));
+                }
+                mode = Some(match value {
+                    "server" => VaultMode::Server,
+                    "client" => VaultMode::Client,
+                    _ => {
+                        return Err(InboxError::InvalidConfig(format!(
+                            "line {line_number}: mode must be server or client"
+                        )))
+                    }
+                });
             }
             "permissions" => {
                 if permissions.is_some() {
@@ -161,6 +200,7 @@ pub fn parse_vault_config(content: &str) -> Result<VaultConfig, InboxError> {
     Ok(VaultConfig {
         public_key,
         permissions,
+        mode: mode.unwrap_or_default(),
     })
 }
 

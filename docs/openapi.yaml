@@ -1,13 +1,17 @@
 openapi: 3.1.1
 info:
   title: Age Inbox API
-  version: 2.1.0
+  version: 2.2.0
   summary: Password-protected age-encrypted drop-off inboxes
   description: |
     Age Inbox stores age-encrypted payloads (`.age`) and encrypted JSON metadata sidecars
-    (`.meta.age`) inside named vaults. The server encrypts uploads for the vault recipient.
-    Encryption happens server-side, so this is not end-to-end encryption and the public key is
-    not an upload credential.
+    (`.meta.age`) inside named vaults. Vault configuration selects a mode:
+
+    * `server`: the server receives plaintext uploads, encrypts them, and can unlock with a
+      password for decrypted reads. Vaults without an explicit `mode` default to this mode.
+    * `client`: only already-encrypted payload and metadata files are accepted; the server
+      stores them unchanged and never unlocks or decrypts them. Clients encrypt with the
+      vault's classic age X25519 recipient and decrypt locally with the matching identity.
 
     ## API versions
 
@@ -18,6 +22,13 @@ info:
       `path` for nested paths, stable error codes in `{"error":{"code","message"}}`,
       unambiguous `ciphertext_size` / `plaintext_size` fields and JSON `416` errors. Both
       versions share the same vault data, process-wide unlock state and permissions.
+
+    ## Vault mode restrictions
+
+    In `client` mode, unlock/lock, decrypted list/metadata/download, owner delete and plaintext
+    uploads are rejected in both API versions with `403 vault_mode_not_allowed` (legacy v1 uses
+    its error envelope). Raw listing, raw payload/metadata download and raw deletion remain
+    available according to permissions.
 
     ## Response caching
 
@@ -158,7 +169,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
         '403':
-          description: Upload disabled by vault permissions.
+          description: Upload disabled by vault permissions or vault is in client mode.
           content:
             application/json:
               schema:
@@ -212,7 +223,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
         '403':
-          description: Upload or subfolders disabled by vault permissions.
+          description: Upload or subfolders disabled by vault permissions or vault is in client mode.
           content:
             application/json:
               schema:
@@ -242,6 +253,7 @@ paths:
       operationId: unlockVault
       tags: [Sessions]
       summary: Open or refresh the process-wide vault unlock (legacy v1)
+      description: Server-mode vaults only; client-mode vaults return 403.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
       requestBody:
@@ -273,7 +285,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
         '403':
-          description: Lock/unlock disabled by vault permissions.
+          description: Lock/unlock disabled by vault permissions or vault is in client mode.
           content:
             application/json:
               schema:
@@ -309,6 +321,7 @@ paths:
       operationId: lockVault
       tags: [Sessions]
       summary: Close the process-wide vault unlock (legacy v1)
+      description: Server-mode vaults only; client-mode vaults return 403.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
       responses:
@@ -325,7 +338,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
         '403':
-          description: Lock/unlock disabled by vault permissions.
+          description: Lock/unlock disabled by vault permissions or vault is in client mode.
           content:
             application/json:
               schema:
@@ -343,7 +356,7 @@ paths:
       operationId: listFiles
       tags: [Files]
       summary: List payloads with decrypted metadata (legacy v1)
-      description: Requires an active process-wide unlock. Payloads without a decryptable sidecar are skipped.
+      description: Requires an active process-wide unlock and a server-mode vault. Payloads without a decryptable sidecar are skipped. Client-mode vaults return 403.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
       responses:
@@ -371,7 +384,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
         '403':
-          description: List disabled by vault permissions.
+          description: List disabled by vault permissions or vault is in client mode.
           content:
             application/json:
               schema:
@@ -390,8 +403,9 @@ paths:
       tags: [Files]
       summary: Download decrypted content (legacy v1)
       description: |
-        Legacy wildcard path capture. Requires both `allow_download` and an active unlock.
-        A decryptable metadata sidecar is required. The plaintext size for ranges is obtained
+        Legacy wildcard path capture. Requires both `allow_download` and an active unlock in a
+        server-mode vault; client-mode vaults return 403. A decryptable metadata sidecar is required.
+        The plaintext size for ranges is obtained
         by authenticating the age payload's final chunk, not from sidecar `filesize`.
         Single byte ranges only; multiple ranges, unknown units, invalid syntax and `If-Range`
         are ignored with a full `200` response.
@@ -445,7 +459,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
         '403':
-          description: Download disabled by vault permissions.
+          description: Download disabled by vault permissions or vault is in client mode.
           content:
             application/json:
               schema:
@@ -475,7 +489,7 @@ paths:
       operationId: getFileMetadata
       tags: [Files]
       summary: Read decrypted metadata (legacy v1)
-      description: Requires `allow_metadata` and an active unlock. The legacy response overwrites `filesize` with the ciphertext size on disk.
+      description: Requires `allow_metadata`, a server-mode vault and an active unlock. The legacy response overwrites `filesize` with the ciphertext size on disk. Client-mode vaults return 403.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
         - $ref: '#/components/parameters/RelativePathPathV1'
@@ -502,7 +516,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
         '403':
-          description: Metadata access disabled by vault permissions.
+          description: Metadata access disabled by vault permissions or vault is in client mode.
           content:
             application/json:
               schema:
@@ -526,7 +540,7 @@ paths:
       operationId: deleteFile
       tags: [Files]
       summary: Delete a payload and sidecar (legacy v1)
-      description: Requires `allow_delete` and a non-expired unlock. Payload `.age` paths only. Legacy clients receive `403` when locked or expired.
+      description: Requires `allow_delete` and a non-expired unlock in a server-mode vault. Payload `.age` paths only. Legacy clients receive `403` when locked or expired; client-mode vaults return `403` for both v1 and v2.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
         - $ref: '#/components/parameters/RelativePathPathV1'
@@ -540,7 +554,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV1'
         '403':
-          description: Vault locked/expired or delete disabled.
+          description: Vault locked/expired, delete disabled or vault is in client mode.
           content:
             application/json:
               schema:
@@ -695,16 +709,16 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CreateInboxRequest'
+              $ref: '#/components/schemas/CreateInboxRequestV2'
       responses:
         '200':
-          description: Vault created.
+          description: Vault created. Defaults to server mode when `mode` is omitted.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreateInboxResponse'
         '400':
-          description: Invalid vault name or malformed JSON (`invalid_json` or `invalid_name`).
+          description: Invalid vault name, missing/contradictory mode fields or invalid public key (`invalid_name`, `invalid_request`, `invalid_public_key`).
           content:
             application/json:
               schema:
@@ -728,7 +742,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
         '422':
-          description: Unknown or missing JSON fields (`invalid_request`).
+          description: Unknown or invalid JSON fields, including an unknown mode value (`invalid_request`).
           content:
             application/json:
               schema:
@@ -739,16 +753,16 @@ paths:
     get:
       operationId: getVaultConfigV2
       tags: [Vaults]
-      summary: Read vault permissions
+      summary: Read vault mode, public recipient and permissions
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
       responses:
         '200':
-          description: Public permission policy.
+          description: Public mode, X25519 recipient and permission policy.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/VaultConfigResponse'
+                $ref: '#/components/schemas/VaultConfigResponseV2'
         '400':
           description: Invalid vault name (`invalid_name`).
           content:
@@ -778,6 +792,8 @@ paths:
         metadata to 256 KiB, and the request body to `MAX_UPLOAD_SIZE_BYTES` (1 GiB default).
         Payload and sidecar are published sidecar-first without overwriting existing files.
         Uploads do not require unlock; `allow_upload` and (for subfolders) `allow_subfolders` gate them.
+        This endpoint is available only for `mode: server` vaults; client-mode vaults must use
+        `/v2/inbox/{name}/upload-encrypted`.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
         - $ref: '#/components/parameters/UploadPathQuery'
@@ -801,7 +817,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
         '403':
-          description: Upload or subfolders disabled (`permission_denied`, `subfolders_not_allowed`).
+          description: Upload or subfolders disabled, or vault is not in server mode (`permission_denied`, `subfolders_not_allowed`, `vault_mode_not_allowed`).
           content:
             application/json:
               schema:
@@ -826,12 +842,76 @@ paths:
                 $ref: '#/components/schemas/ErrorResV2'
         '500':
           $ref: '#/components/responses/InternalErrorV2'
+  /v2/inbox/{name}/upload-encrypted:
+    post:
+      operationId: uploadFileEncryptedV2
+      tags: [Files]
+      summary: Upload a client-encrypted payload and metadata sidecar
+      description: |
+        Available only for `mode: client` vaults (server-mode vaults return
+        `403 vault_mode_not_allowed`). Requires `allow_upload` and, when `path` is present,
+        `allow_subfolders`. No unlock is required. The multipart body must contain exactly one
+        binary `file` part and exactly one binary `metadata` part; unknown or duplicate parts are
+        rejected. Both parts are stored unchanged as `.age` and `.meta.age` beneath generated
+        `drop-<32 hex>` names. Each file must be a binary age v1 file with an X25519 recipient
+        stanza and must not be passphrase-encrypted; the server validates structure and recipient
+        type only and cannot prove decryptability by the configured recipient. The payload is
+        bounded by `MAX_UPLOAD_SIZE_BYTES`; the encrypted metadata part is limited to 320 KiB.
+        Publication is sidecar-first without overwriting existing files.
+      parameters:
+        - $ref: '#/components/parameters/VaultNamePath'
+        - $ref: '#/components/parameters/UploadPathQuery'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/EncryptedUploadForm'
+      responses:
+        '200':
+          description: Encrypted payload and sidecar stored. The returned path is relative to the vault.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EncryptedUploadResponseV2'
+        '400':
+          description: Invalid name/path/query, malformed multipart, missing/repeated file or metadata, or invalid age file (`invalid_encrypted_file`, `missing_metadata`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '403':
+          description: Upload or subfolders disabled, or vault is not in client mode (`permission_denied`, `subfolders_not_allowed`, `vault_mode_not_allowed`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '404':
+          description: Vault or config missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '413':
+          description: Metadata ciphertext or request body limit exceeded (`payload_too_large`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '415':
+          description: Content-Type is not multipart/form-data (`unsupported_media_type`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResV2'
+        '500':
+          $ref: '#/components/responses/InternalErrorV2'
   /v2/inbox/{name}/unlock:
     post:
       operationId: unlockVaultV2
       tags: [Sessions]
       summary: Open or refresh the process-wide vault unlock
-      description: Verifies the password by deterministic key derivation and opens an in-memory window (one hour by default) for all clients of this server process. Returns no token.
+      description: Verifies the password by deterministic key derivation and opens an in-memory window (one hour by default) for all clients of this server process. Returns no token. Server-mode vaults only; client-mode vaults return 403.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
       requestBody:
@@ -860,7 +940,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
         '403':
-          description: Lock/unlock disabled (`permission_denied`).
+          description: Lock/unlock disabled or vault is in client mode (`permission_denied`, `vault_mode_not_allowed`).
           content:
             application/json:
               schema:
@@ -896,6 +976,7 @@ paths:
       operationId: lockVaultV2
       tags: [Sessions]
       summary: Immediately close the process-wide vault unlock
+      description: Server-mode vaults only; client-mode vaults return 403.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
       responses:
@@ -912,7 +993,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
         '403':
-          description: Lock/unlock disabled.
+          description: Lock/unlock disabled or vault is in client mode (`permission_denied`, `vault_mode_not_allowed`).
           content:
             application/json:
               schema:
@@ -930,7 +1011,7 @@ paths:
       operationId: listFilesV2
       tags: [Files]
       summary: List payloads in an unlocked vault
-      description: Requires an active unlock and `allow_list`. If `allow_metadata` is false, original `filename` and `origin` are returned as null without decrypting sidecars. Payloads without an existing sidecar are skipped.
+      description: Requires an active unlock, a server-mode vault and `allow_list`. If `allow_metadata` is false, original `filename` and `origin` are returned as null without decrypting sidecars. Payloads without an existing sidecar are skipped. Client-mode vaults return 403.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
       responses:
@@ -958,7 +1039,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
         '403':
-          description: List disabled.
+          description: List disabled or vault is in client mode (`permission_denied`, `vault_mode_not_allowed`).
           content:
             application/json:
               schema:
@@ -977,7 +1058,7 @@ paths:
       tags: [Files]
       summary: Stream decrypted content with optional byte range
       description: |
-        Requires `allow_download`, an active unlock and an existing sidecar. If
+        Requires `allow_download`, an active unlock, a server-mode vault and an existing sidecar. If
         `allow_metadata` is false the sidecar is not decrypted and the original metadata filename is not exposed; the
         attachment name falls back to the stored drop name. Range totals and bounds refer to
         plaintext bytes and are derived from the authenticated payload, never from sidecar
@@ -1038,7 +1119,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
         '403':
-          description: Download disabled.
+          description: Download disabled or vault is in client mode (`permission_denied`, `vault_mode_not_allowed`).
           content:
             application/json:
               schema:
@@ -1064,7 +1145,7 @@ paths:
       operationId: getFileMetadataV2
       tags: [Files]
       summary: Read decrypted metadata with explicit size fields
-      description: Requires `allow_metadata` and an active unlock. `plaintext_size` is the optional value recorded in the sidecar; `ciphertext_size` is the payload length on disk. Custom metadata is returned in the nested `extended` object so it cannot collide with server-defined fields.
+      description: Requires `allow_metadata`, an active unlock and a server-mode vault. `plaintext_size` is the optional value recorded in the sidecar; `ciphertext_size` is the payload length on disk. Custom metadata is returned in the nested `extended` object so it cannot collide with server-defined fields. Client-mode vaults return 403.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
         - $ref: '#/components/parameters/FilePathQuery'
@@ -1091,7 +1172,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
         '403':
-          description: Metadata access disabled.
+          description: Metadata access disabled or vault is in client mode (`permission_denied`, `vault_mode_not_allowed`).
           content:
             application/json:
               schema:
@@ -1115,7 +1196,7 @@ paths:
       operationId: deleteFileV2
       tags: [Files]
       summary: Delete a payload and its sidecar
-      description: Requires `allow_delete` and a non-expired active unlock. Only `.age` payload paths are accepted; metadata sidecars cannot be targeted directly.
+      description: Requires `allow_delete` and a non-expired active unlock in a server-mode vault. Only `.age` payload paths are accepted; metadata sidecars cannot be targeted directly. Client-mode vaults return 403; use raw delete instead.
       parameters:
         - $ref: '#/components/parameters/VaultNamePath'
         - $ref: '#/components/parameters/FilePathQuery'
@@ -1135,7 +1216,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResV2'
         '403':
-          description: Delete disabled.
+          description: Delete disabled or vault is in client mode (`permission_denied`, `vault_mode_not_allowed`).
           content:
             application/json:
               schema:
@@ -1457,7 +1538,7 @@ components:
       properties:
         code:
           type: string
-          description: Stable machine-readable error code such as `invalid_name`, `invalid_path`, `invalid_query`, `vault_locked`, `vault_unlock_expired`, `permission_denied`, `invalid_password`, `range_not_satisfiable`, `payload_too_large`, `unsupported_media_type`, `invalid_json`, `invalid_request`, `route_not_found` or `method_not_allowed`.
+          description: Stable machine-readable error code such as `invalid_name`, `invalid_path`, `invalid_query`, `vault_locked`, `vault_unlock_expired`, `permission_denied`, `vault_mode_not_allowed`, `invalid_public_key`, `invalid_encrypted_file`, `missing_metadata`, `invalid_password`, `range_not_satisfiable`, `payload_too_large`, `unsupported_media_type`, `invalid_json`, `invalid_request`, `route_not_found` or `method_not_allowed`.
         message:
           type: string
     ErrorResV2:
@@ -1494,11 +1575,29 @@ components:
           type: boolean
         allow_lock_unlock:
           type: boolean
+    VaultMode:
+      type: string
+      enum: [server, client]
+      description: |
+        `server` derives keys from a password and allows server-side decryption.
+        `client` accepts only client-encrypted deposits and never unlocks or decrypts.
     VaultConfigResponse:
       type: object
       additionalProperties: false
       required: [permissions]
       properties:
+        permissions:
+          $ref: '#/components/schemas/VaultPermissions'
+    VaultConfigResponseV2:
+      type: object
+      additionalProperties: false
+      required: [mode, public_key, permissions]
+      properties:
+        mode:
+          $ref: '#/components/schemas/VaultMode'
+        public_key:
+          type: string
+          description: Classic age X25519 recipient (`age1...`) used to encrypt client-mode deposits.
         permissions:
           $ref: '#/components/schemas/VaultPermissions'
     CreateInboxPermissions:
@@ -1523,6 +1622,7 @@ components:
     CreateInboxRequest:
       type: object
       additionalProperties: false
+      description: Legacy v1 creation request. It always creates a server-mode vault.
       required: [name, password]
       properties:
         name:
@@ -1531,6 +1631,27 @@ components:
         password:
           type: string
           description: Password used for deterministic Argon2id + X25519 key derivation. Never stored.
+        permissions:
+          $ref: '#/components/schemas/CreateInboxPermissions'
+    CreateInboxRequestV2:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: Portable single path component; no `/`, `\\`, dot segments, NUL/control characters, Windows forbidden characters or reserved device names.
+        mode:
+          allOf:
+            - $ref: '#/components/schemas/VaultMode'
+          default: server
+          description: Mode for the new vault. Omitted values default to `server` for compatibility.
+        password:
+          type: string
+          description: Required in `server` mode; forbidden in `client` mode. Never stored.
+        public_key:
+          type: string
+          description: Required classic age X25519 recipient (`age1...`) in `client` mode; forbidden in `server` mode.
         permissions:
           $ref: '#/components/schemas/CreateInboxPermissions'
     CreateInboxResponse:
@@ -1542,7 +1663,7 @@ components:
           type: boolean
         public_key:
           type: string
-          description: Classic age X25519 recipient (`age1...`). Returned only at creation; not required for uploads.
+          description: Classic age X25519 recipient (`age1...`). In server mode it is not required for uploads; in client mode clients encrypt with it.
     MessageResponse:
       type: object
       additionalProperties: false
@@ -1586,6 +1707,32 @@ components:
           type: string
           description: JSON object merged into encrypted metadata; cannot replace `filename`, `origin` or `filesize` and cannot collide with another named field. Non-file fields are limited to 64 KiB and total serialized metadata to 256 KiB.
       additionalProperties: true
+    EncryptedUploadForm:
+      type: object
+      description: Multipart upload for client-mode vaults. Exactly one binary `file` and one binary `metadata` part; both must be binary age v1 files with an X25519 recipient stanza.
+      required: [file, metadata]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Client-encrypted payload stored unchanged as `.age`, bounded by MAX_UPLOAD_SIZE_BYTES.
+        metadata:
+          type: string
+          format: binary
+          description: Client-encrypted metadata sidecar stored unchanged as `.meta.age`, limited to 320 KiB of ciphertext.
+      additionalProperties: false
+    EncryptedUploadResponseV2:
+      type: object
+      additionalProperties: false
+      required: [path, ciphertext_size]
+      properties:
+        path:
+          type: string
+          description: Server-generated storage path relative to the vault root.
+        ciphertext_size:
+          type: integer
+          minimum: 0
+          description: Ciphertext bytes of the stored payload. The server cannot verify plaintext size or decryptability without the client identity.
     UploadResponseV2:
       type: object
       additionalProperties: false
